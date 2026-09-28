@@ -9,13 +9,16 @@ from __future__ import annotations
 import argparse
 from contextlib import closing, contextmanager
 from datetime import datetime
+import hashlib
 import json
 import math
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 import sys
+import tempfile
 import time
 from typing import Iterator
 
@@ -24,12 +27,15 @@ ROOT = Path(__file__).resolve().parents[1]
 SOURCE_DEFAULT = ROOT / "data" / "AICQ.db"
 STUDY_DEFAULT = ROOT / "data" / "prospective_research.sqlite3"
 SCHEMA_VERSION = "prospective-memory-v1"
+EVIDENCE_SCHEMA_VERSION = "multimodal-evidence-v1"
 CHECKPOINT_GAP_MS = 5 * 60_000
 MIN_CANDIDATE_AGE_MS = 30 * 60_000
 HORIZON_MS = 24 * 60 * 60_000
 FUTURE_USER_LIMIT = 20
 BATCH_SIZE = 500
 CANDIDATES_PER_BAND = 32
+MEDIA_REF_RE = re.compile(r"^\d{6}_[a-zA-Z0-9]{4,12}$")
+WORLD_MEDIA_REF_RE = re.compile(r'(?P<role>viewport_ref|image_ref)="(?P<ref>[^"]+)"')
 
 
 def clock_ms() -> int:
@@ -98,6 +104,28 @@ def open_study(path: Path, *, readonly: bool = False) -> sqlite3.Connection:
             action_finished_at TEXT NOT NULL,
             tool_names_json TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS turn_evidence (
+            source_rowid INTEGER PRIMARY KEY REFERENCES turns(source_rowid),
+            captured_at_ms INTEGER NOT NULL,
+            capture_kind TEXT NOT NULL,
+            result_json TEXT NOT NULL,
+            tool_calls_json TEXT NOT NULL,
+            world_xml TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS media_links (
+            source_kind TEXT NOT NULL,
+            source_id INTEGER NOT NULL,
+            asset_ref TEXT NOT NULL,
+            role TEXT NOT NULL,
+            captured_at_ms INTEGER NOT NULL,
+            capture_kind TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            mime TEXT NOT NULL,
+            byte_size INTEGER NOT NULL,
+            archive_path TEXT NOT NULL,
+            status TEXT NOT NULL,
+            PRIMARY KEY(source_kind, source_id, asset_ref, role)
+        );
         CREATE TABLE IF NOT EXISTS checkpoints (
             id INTEGER PRIMARY KEY,
             created_at_ms INTEGER NOT NULL,
@@ -137,6 +165,232 @@ def set_metadata(db: sqlite3.Connection, key: str, value: object) -> None:
     db.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, str(value)))
 
 
+def _json_or_empty(raw: str) -> object:
+    try:
+        return json.loads(raw or "null")
+    except (TypeError, ValueError):
+        return None
+
+
+def _message_media_refs(segments_json: str, images_json: str) -> set[tuple[str, str]]:
+    refs: set[tuple[str, str]] = set()
+
+    def visit(value: object) -> None:
+        if isinstance(value, dict):
+            ref = str(value.get("image_ref") or "")
+            if MEDIA_REF_RE.fullmatch(ref):
+                refs.add((ref, "message_image"))
+            for item in value.values():
+                visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(_json_or_empty(segments_json))
+    images = _json_or_empty(images_json)
+    if isinstance(images, dict):
+        for ref in images:
+            if MEDIA_REF_RE.fullmatch(str(ref)):
+                refs.add((str(ref), "message_image"))
+    elif isinstance(images, list):
+        for image in images:
+            if isinstance(image, dict) and MEDIA_REF_RE.fullmatch(str(image.get("ref") or "")):
+                refs.add((str(image["ref"]), "message_image"))
+    visit(images)
+    return refs
+
+
+def _turn_media_refs(world_xml: str, tool_calls_json: str) -> set[tuple[str, str]]:
+    refs = {
+        (match.group("ref"), "browser_viewport" if match.group("role") == "viewport_ref" else "world_image")
+        for match in WORLD_MEDIA_REF_RE.finditer(world_xml)
+        if MEDIA_REF_RE.fullmatch(match.group("ref"))
+    }
+
+    def visit(value: object) -> None:
+        if isinstance(value, dict):
+            for key, item in value.items():
+                if key in {"image_ref", "viewport_ref", "viewport_image_ref"}:
+                    ref = str(item or "")
+                    if MEDIA_REF_RE.fullmatch(ref):
+                        refs.add((ref, "tool_image"))
+                else:
+                    visit(item)
+        elif isinstance(value, list):
+            for item in value:
+                visit(item)
+
+    visit(_json_or_empty(tool_calls_json))
+    return refs
+
+
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _archive_media_ref(
+    source: sqlite3.Connection, study: sqlite3.Connection, ref: str
+) -> tuple[str, str, str, int, str]:
+    """Pin exact original bytes without writing to the bot's media store."""
+    try:
+        row = source.execute(
+            """SELECT COALESCE(NULLIF(i.sha256,''),r.sha256), i.mime, i.locator
+               FROM media_refs AS r LEFT JOIN media_images AS i
+                 ON i.image_ref=r.canonical_ref WHERE r.ref=?""",
+            (ref,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        row = None
+    if row is None:
+        return "unregistered", "", "", 0, ""
+    sha = str(row[0] or "").lower()
+    mime = str(row[1] or "")
+    if not re.fullmatch(r"[0-9a-f]{64}", sha) or not row[2]:
+        return "unavailable", sha, mime, 0, ""
+
+    source_root = (Path(metadata(study, "source_path")).parent / "media").resolve()
+    original = Path(row[2]).resolve()
+    if not original.is_relative_to(source_root):
+        return "outside_media_root", sha, mime, 0, ""
+    try:
+        size = original.stat().st_size
+        if _file_sha256(original) != sha:
+            return "hash_mismatch", sha, mime, size, ""
+    except OSError:
+        return "missing", sha, mime, 0, ""
+
+    study_path = Path(study.execute("PRAGMA database_list").fetchone()[2])
+    archive = study_path.parent / "prospective_media" / sha[:2] / sha
+    try:
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        if not archive.exists():
+            try:
+                os.link(original, archive)
+            except OSError:
+                temporary = None
+                try:
+                    with tempfile.NamedTemporaryFile(dir=archive.parent, delete=False) as stream:
+                        temporary = Path(stream.name)
+                        with original.open("rb") as input_stream:
+                            shutil.copyfileobj(input_stream, stream)
+                    if _file_sha256(temporary) != sha:
+                        return "hash_mismatch", sha, mime, size, ""
+                    os.replace(temporary, archive)
+                finally:
+                    if temporary is not None:
+                        temporary.unlink(missing_ok=True)
+        if _file_sha256(archive) != sha:
+            return "hash_mismatch", sha, mime, size, ""
+    except OSError:
+        return "archive_failed", sha, mime, size, ""
+    return "archived", sha, mime, size, str(archive.relative_to(study_path.parent))
+
+
+def _capture_media_links(
+    source: sqlite3.Connection,
+    study: sqlite3.Connection,
+    source_kind: str,
+    source_id: int,
+    refs: set[tuple[str, str]],
+    captured_at_ms: int,
+    capture_kind: str,
+) -> None:
+    details: dict[str, tuple[str, str, str, int, str]] = {}
+    for ref, role in sorted(refs):
+        if ref not in details:
+            details[ref] = _archive_media_ref(source, study, ref)
+        status, sha, mime, size, path = details[ref]
+        study.execute(
+            """INSERT OR IGNORE INTO media_links VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            (source_kind, source_id, ref, role, captured_at_ms, capture_kind,
+             sha, mime, size, path, status),
+        )
+
+
+def _capture_turn_evidence(
+    source: sqlite3.Connection,
+    study: sqlite3.Connection,
+    row: sqlite3.Row,
+    captured_at_ms: int,
+    capture_kind: str,
+) -> None:
+    world_xml = str(row["world_xml"] or "")
+    tool_calls_json = str(row["tool_calls"] or "[]")
+    study.execute(
+        """INSERT OR IGNORE INTO turn_evidence VALUES (?,?,?,?,?,?)""",
+        (row["rowid"], captured_at_ms, capture_kind,
+         str(row["result_json"] or "{}"), tool_calls_json, world_xml),
+    )
+    _capture_media_links(
+        source, study, "turn", int(row["rowid"]),
+        _turn_media_refs(world_xml, tool_calls_json), captured_at_ms, capture_kind,
+    )
+
+
+def _backfill_evidence_after_upgrade(source: sqlite3.Connection, study: sqlite3.Connection) -> None:
+    version = study.execute(
+        "SELECT value FROM metadata WHERE key='evidence_schema_version'"
+    ).fetchone()
+    if version is not None:
+        if version[0] != EVIDENCE_SCHEMA_VERSION:
+            raise RuntimeError(f"Evidence schema mismatch: {version[0]}")
+        return
+
+    captured_at = clock_ms()
+    turn_cursor = int(metadata(study, "initial_turn_cursor"))
+    turn_end = int(metadata(study, "turn_cursor"))
+    message_cursor = int(metadata(study, "initial_message_cursor"))
+    message_end = int(metadata(study, "message_cursor"))
+    source.execute("BEGIN")
+    try:
+        while turn_cursor < turn_end:
+            rows = source.execute(
+                """SELECT rowid,result_json,tool_calls,world_xml FROM bot_turns
+                   WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?""",
+                (turn_cursor, turn_end, BATCH_SIZE),
+            ).fetchall()
+            if not rows:
+                break
+            with study:
+                for row in rows:
+                    _capture_turn_evidence(
+                        source, study, row, captured_at, "recovered_after_upgrade"
+                    )
+            turn_cursor = int(rows[-1]["rowid"])
+
+        while message_cursor < message_end:
+            rows = source.execute(
+                """SELECT id,images,content_segments FROM chat_messages
+                   WHERE id>? AND id<=? ORDER BY id LIMIT ?""",
+                (message_cursor, message_end, BATCH_SIZE),
+            ).fetchall()
+            if not rows:
+                break
+            with study:
+                for row in rows:
+                    frozen = study.execute(
+                        "SELECT content_segments_json FROM messages WHERE source_id=?",
+                        (row["id"],),
+                    ).fetchone()
+                    if frozen is None:
+                        continue
+                    refs = _message_media_refs(frozen[0], str(row["images"] or "[]"))
+                    _capture_media_links(
+                        source, study, "message", int(row["id"]), refs,
+                        captured_at, "recovered_after_upgrade",
+                    )
+            message_cursor = int(rows[-1]["id"])
+    finally:
+        source.rollback()
+    with study:
+        set_metadata(study, "evidence_schema_version", EVIDENCE_SCHEMA_VERSION)
+        set_metadata(study, "evidence_backfill_at_ms", captured_at)
+
+
 def initialize(source: sqlite3.Connection, study: sqlite3.Connection, source_path: Path) -> None:
     existing = study.execute("SELECT value FROM metadata WHERE key='schema_version'").fetchone()
     if existing is not None:
@@ -144,6 +398,7 @@ def initialize(source: sqlite3.Connection, study: sqlite3.Connection, source_pat
             raise RuntimeError(f"Study schema mismatch: {existing[0]}")
         if metadata(study, "source_path") != str(source_path.resolve()):
             raise RuntimeError("Study database is bound to another source database")
+        _backfill_evidence_after_upgrade(source, study)
         return
 
     # The initial cursors are a strict boundary: earlier rows are never replayed
@@ -164,6 +419,8 @@ def initialize(source: sqlite3.Connection, study: sqlite3.Connection, source_pat
             "initial_turn_cursor": turn_cursor,
             "message_cursor": message_cursor,
             "turn_cursor": turn_cursor,
+            "evidence_schema_version": EVIDENCE_SCHEMA_VERSION,
+            "evidence_backfill_at_ms": started_at_ms,
         }.items():
             set_metadata(study, key, value)
 
@@ -177,7 +434,7 @@ def _record_messages(
     while cursor < source_max:
         rows = source.execute(
             """SELECT id, created_at, timestamp, session_key, role, message_id,
-                      sender_id, content, content_type, content_segments, reply_to
+                      sender_id, content, content_type, content_segments, images, reply_to
                FROM chat_messages WHERE id>? AND id<=? ORDER BY id LIMIT ?""",
             (cursor, source_max, BATCH_SIZE),
         ).fetchall()
@@ -202,6 +459,13 @@ def _record_messages(
                         str(row["content"] or ""), str(row["content_type"] or ""),
                         str(row["content_segments"] or "[]"), str(row["reply_to"] or ""),
                     ),
+                )
+                _capture_media_links(
+                    source, study, "message", int(row["id"]),
+                    _message_media_refs(
+                        str(row["content_segments"] or "[]"), str(row["images"] or "[]")
+                    ),
+                    seen_at, "live",
                 )
                 if row["role"] == "user" and persisted >= started_at_ms and occurred >= started_at_ms:
                     active_sessions.add(str(row["session_key"] or ""))
@@ -232,7 +496,7 @@ def _record_turns(source: sqlite3.Connection, study: sqlite3.Connection, source_
     while cursor < source_max:
         rows = source.execute(
             """SELECT rowid, turn_id, created_at, focus_platform, focus_type,
-                      focus_id, conv_type, conv_id, result_json, tool_calls
+                      focus_id, conv_type, conv_id, result_json, tool_calls, world_xml
                FROM bot_turns WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?""",
             (cursor, source_max, BATCH_SIZE),
         ).fetchall()
@@ -264,6 +528,7 @@ def _record_turns(source: sqlite3.Connection, study: sqlite3.Connection, source_
                         json_text(_tool_names(row["tool_calls"])),
                     ),
                 )
+                _capture_turn_evidence(source, study, row, seen_at, "live")
             cursor = int(rows[-1]["rowid"])
             set_metadata(study, "turn_cursor", cursor)
 
@@ -473,10 +738,14 @@ def collect_once(source: sqlite3.Connection, study: sqlite3.Connection) -> None:
 
 def status(study: sqlite3.Connection) -> dict:
     result = {key: metadata(study, key) for key in (
-        "schema_version", "source_path", "started_at_ms", "message_cursor", "turn_cursor"
+        "schema_version", "evidence_schema_version", "source_path",
+        "started_at_ms", "message_cursor", "turn_cursor"
     )}
-    for table in ("messages", "turns", "checkpoints", "outcomes"):
+    for table in ("messages", "turns", "turn_evidence", "media_links", "checkpoints", "outcomes"):
         result[table] = int(study.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+    result["archived_media_links"] = int(study.execute(
+        "SELECT COUNT(*) FROM media_links WHERE status='archived'"
+    ).fetchone()[0])
     result["direct_reply_hits"] = int(study.execute(
         """SELECT COUNT(*) FROM outcomes WHERE task='direct_reply'
            AND json_extract(label_json,'$.candidate_source_id') IS NOT NULL"""

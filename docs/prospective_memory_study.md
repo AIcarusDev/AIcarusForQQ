@@ -40,11 +40,40 @@ timestamp remain in the evidence journal but are excluded from predictions and
 future labels.
 
 `chat_messages` content and segment references are copied as they first appear
-in the collector. Image bytes are not copied. Bot turns retain their source
-identity, timing, prompt-snapshot reference and tool names, without copying
-large cognition or world XML. Later changes or retractions in the bot database
-do not silently rewrite the research evidence. The bot's cognition-derived
+in the collector. Later changes or retractions in the bot database do not
+silently rewrite the research evidence. The bot's cognition-derived
 `MemoryEvents` are deliberately excluded from ground-truth labels.
+
+## Cross-platform and multimodal evidence
+
+QQ is only the first **prediction task**, not the boundary of the evidence
+model. Every newly persisted `bot_turns` row is copied into `turn_evidence`,
+including `home/default` browser play and future workspace tool use. The
+evidence preserves the original result JSON (including `cognition`), world XML,
+and tool arguments/results. The research database records when it copied them.
+The world and tool results are observations/actions; `cognition` is the bot's
+interpretation. It can be a model input but cannot be a ground-truth label for
+what the browser displayed or what a workspace command actually changed.
+
+Image references from chat messages, browser world snapshots, and tool results
+are linked in `media_links` to their media-registry SHA-256, MIME type, and a
+content-addressed research archive under `data/prospective_media/`. The
+collector verifies the original bytes and pins them with a hard link when
+possible, falling back to a verified copy. Missing or changed media is recorded
+as a status rather than silently replaced by a caption. The image file and its
+textual description remain separate evidence. Audio, video, and arbitrary
+workspace files need corresponding artifact adapters before they can receive
+the same guarantee; the present implementation archives registered images.
+
+This evidence extension is `multimodal-evidence-v1` and does not alter the
+frozen QQ prediction protocol. On upgrade, it repairs only turns and messages
+observed after the original study boundary. Repaired rows carry
+`capture_kind=recovered_after_upgrade` and their actual later capture time;
+they cannot be treated as available to earlier predictions. Future rows are
+captured as `live`. Browser and workspace outcome tasks still need separate,
+versioned definitions before any model comparison. A tool call log can show a
+workspace action and returned output, but it is not a complete timeline of
+background file changes.
 
 ## Evaluation sequence
 
