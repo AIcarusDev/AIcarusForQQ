@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from pydantic import ConfigDict, Field, RootModel
+from browser.input_timing import OptionalInputDelayMs
 
 from browser.session import (
     get_browser_session,
@@ -83,6 +84,7 @@ class BrowserLocatorCountArgs(BrowserLocatorBaseArgs):
 
 
 class BrowserLocatorClickArgs(BrowserLocatorTargetArgs):
+    delay_ms: OptionalInputDelayMs = None
     op: Literal["click"] = Field(description="点击匹配元素。多匹配时填写 nth。")
 
 
@@ -92,6 +94,7 @@ class BrowserLocatorFillArgs(BrowserLocatorTargetArgs):
 
 
 class BrowserLocatorPressArgs(BrowserLocatorTargetArgs):
+    delay_ms: OptionalInputDelayMs = None
     op: Literal["press"] = Field(description="在匹配元素上按键。")
     key: str = Field(min_length=1, description="按键名，例如 Enter、Escape、ArrowDown。")
 
@@ -220,6 +223,7 @@ def _execute_in_browser_thread(**kwargs) -> dict:
             text=str(kwargs.get("input_text") or ""),
             attr=str(kwargs.get("attribute") or ""),
             key=str(kwargs.get("key") or ""),
+            delay_ms=kwargs.get("delay_ms"),
             options=kwargs.get("select_options") or kwargs.get("eval_options") or (kwargs.get("options") if isinstance(kwargs.get("options"), dict) else {}),
             timeout_ms=10_000,
             wait_kwargs=None,

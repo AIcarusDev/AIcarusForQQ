@@ -7,6 +7,7 @@ from typing import Any, Literal
 from pydantic import Field, RootModel
 
 from .prompt import DESCRIPTION
+from browser.input_timing import OptionalInputDelayMs
 from browser.session import (
     close_browser_session,
     get_browser_session,
@@ -40,6 +41,7 @@ class BrowserScrollRegionArgs(ToolArgsModel):
 
 
 class BrowserClickArgs(ToolArgsModel):
+    delay_ms: OptionalInputDelayMs = None
     action: Literal["click"] = Field(description="点击目标。")
     index: int = Field(description="action=click 时点击当前 click_targets 中的第几个目标。")
 
@@ -51,10 +53,12 @@ class BrowserMoveXYArgs(ToolArgsModel):
 
 
 class BrowserConfirmClickArgs(ToolArgsModel):
+    delay_ms: OptionalInputDelayMs = None
     action: Literal["confirm_click"] = Field(description="确认上一次 move_xy 标定的坐标点击。")
 
 
 class BrowserClickXYArgs(ToolArgsModel):
+    delay_ms: OptionalInputDelayMs = None
     action: Literal["click_xy"] = Field(description="点击坐标。")
     x: float = Field(description="x 坐标，单位为当前浏览器视口 CSS 像素，左上角为 0,0。")
     y: float = Field(description="y 坐标，单位为当前浏览器视口 CSS 像素，左上角为 0,0。")
@@ -164,7 +168,7 @@ def _compact_clicked(clicked: Any) -> dict:
     if not isinstance(clicked, dict):
         return {}
     compact: dict[str, Any] = {}
-    for key in ("ok", "x", "y", "error", "count"):
+    for key in ("ok", "x", "y", "error", "count", "delay_ms"):
         if key in clicked:
             compact[key] = clicked[key]
     target = clicked.get("target")
@@ -284,7 +288,7 @@ def _execute_in_browser_thread(**kwargs) -> dict:
 
     if action == "click":
         index = int(kwargs.get("index") or 0)
-        clicked = session.click_target(index)
+        clicked = session.click_target(index, delay_ms=kwargs.get("delay_ms"))
         href = ""
         if isinstance(clicked.get("target"), dict):
             href = str(clicked["target"].get("href") or "")
@@ -314,7 +318,7 @@ def _execute_in_browser_thread(**kwargs) -> dict:
         return result
 
     if action == "confirm_click":
-        clicked = session.confirm_pending_click()
+        clicked = session.confirm_pending_click(delay_ms=kwargs.get("delay_ms"))
         if not clicked.get("ok"):
             return {"error": clicked.get("error") or "confirm_click failed"}
         events = session.wait_ready(**wait_kwargs)
@@ -332,10 +336,10 @@ def _execute_in_browser_thread(**kwargs) -> dict:
             y = float(y_val)
         except (TypeError, ValueError):
             return {"error": "click_xy requires numeric x and y"}
-        page.mouse.click(x, y)
+        clicked = session.click_xy(x, y, delay_ms=kwargs.get("delay_ms"))
         events = session.wait_ready(**wait_kwargs)
         result = session.result(events=[f"click_xy={x:.1f},{y:.1f}", *events])
-        result["clicked"] = {"ok": True, "x": x, "y": y}
+        result["clicked"] = clicked
         return result
 
     if action == "switch_tab":

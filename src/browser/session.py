@@ -32,6 +32,7 @@ from browser.image_resources import (
     BrowserImageResourceRegistry,
     MAX_BROWSER_IMAGE_BYTES,
 )
+from browser.input_timing import resolve_input_delay
 from browser.gateway import (
     chromium_gateway_args,
     close_browser_gateway,
@@ -827,8 +828,7 @@ class BrowserSession:
         rows.sort(key=lambda item: (int(item.get("y") or 0), int(item.get("x") or 0)))
         return rows
 
-    def click_target(self, index: int) -> dict[str, Any]:
-        page = self.require_page()
+    def click_target(self, index: int, *, delay_ms: int | None = None) -> dict[str, Any]:
         try:
             item = self.latest_click_targets[int(index)]
         except (IndexError, TypeError, ValueError):
@@ -844,9 +844,9 @@ class BrowserSession:
             return {"ok": False, "error": "click target has no usable center", "index": index, "count": len(self.latest_click_targets)}
         if x < 0 or y < 0:
             return {"ok": False, "error": "click target has no usable center", "index": index, "count": len(self.latest_click_targets)}
-        page.mouse.click(x, y)
+        clicked = self.click_xy(x, y, delay_ms=delay_ms)
         return {
-            "ok": True,
+            **clicked,
             "target": {
                 "index": index,
                 "role": item.get("role"),
@@ -892,13 +892,17 @@ class BrowserSession:
         self.pending_click_xy = (float(x), float(y))
         return {"ok": True, "x": self.pending_click_xy[0], "y": self.pending_click_xy[1]}
 
-    def confirm_pending_click(self) -> dict[str, Any]:
+    def click_xy(self, x: float, y: float, *, delay_ms: int | None = None) -> dict[str, Any]:
+        delay = resolve_input_delay(delay_ms)
+        self.require_page().mouse.click(x, y, delay=delay)
+        return {"ok": True, "x": x, "y": y, "delay_ms": delay}
+
+    def confirm_pending_click(self, *, delay_ms: int | None = None) -> dict[str, Any]:
         if self.pending_click_xy is None:
             return {"ok": False, "error": "No pending click. Use move_xy first."}
         x, y = self.pending_click_xy
         self.pending_click_xy = None
-        self.require_page().mouse.click(x, y)
-        return {"ok": True, "x": x, "y": y}
+        return self.click_xy(x, y, delay_ms=delay_ms)
 
     def viewport_state(self) -> dict[str, Any]:
         page = self.require_page()
@@ -1659,6 +1663,7 @@ class BrowserSession:
         text: str = "",
         attr: str = "",
         key: str = "",
+        delay_ms: int | None = None,
         options: dict[str, Any] | None = None,
         timeout_ms: int = 10_000,
         wait_kwargs: dict[str, Any] | None = None,
@@ -1674,7 +1679,8 @@ class BrowserSession:
         if op in {"click", "fill", "press", "select_option", "list_options", "eval"} and nth is None and count != 1:
             raise ValueError(f"locator matched {count} elements; pass nth for non-unique locator")
         if op == "click":
-            target.click(timeout=timeout_ms)
+            detail["delay_ms"] = resolve_input_delay(delay_ms)
+            target.click(timeout=timeout_ms, delay=detail["delay_ms"])
             events = self.wait_ready(**(wait_kwargs or {}))
             detail["events"] = events
             return {"detail": detail, "changed": True}
@@ -1682,7 +1688,8 @@ class BrowserSession:
             target.fill(text, timeout=timeout_ms)
             return {"detail": detail, "changed": True}
         if op == "press":
-            target.press(key or text, timeout=timeout_ms)
+            detail["delay_ms"] = resolve_input_delay(delay_ms)
+            target.press(key or text, timeout=timeout_ms, delay=detail["delay_ms"])
             return {"detail": detail, "changed": True}
         if op == "select_option":
             selection: Any

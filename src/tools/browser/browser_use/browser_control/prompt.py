@@ -7,6 +7,7 @@ DESCRIPTION = """
 关闭标签页使用 action=close_tab,index；action=close_browser 直接关闭整个浏览器。
 
 注意：
+- click、click_xy、confirm_click 默认按住随机 80–120ms 再松开，可用 delay_ms 指定 0–1000ms；这不是点击后的等待，过长可能触发长按或连发。
 - 如果你关闭了浏览器的最后一个标签页，则等同于关闭整个浏览器。
 
 好习惯：
