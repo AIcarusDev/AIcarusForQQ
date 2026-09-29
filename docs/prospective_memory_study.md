@@ -29,8 +29,11 @@ trailing 100 observed human messages.
 The primary **automatic** target is the first explicit QQ reply, within the
 next 20 human messages or 24 hours, to a candidate message that was already
 available at the checkpoint. `reply_to` and the referenced source row form an
-external, inspectable label. A missing direct reply is a negative only for this
-narrow target; it says nothing about implicit semantic relevance. The
+external, inspectable label. This target measures which older message is
+explicitly referenced in a later QQ message. The later reply may start a new
+topic, so it does not establish that the older message was relevant to the
+checkpoint's preceding query. A missing direct reply is a negative only for
+this narrow target; it says nothing about implicit semantic relevance. The
 next-speaker task checks the timing and probability pipeline, but a win on it
 alone does not validate memory. Historical QQ message timestamps and database
 write times are stored separately from the collector's first-seen time.
