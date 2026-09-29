@@ -12,6 +12,15 @@ from scripts import prospective_research as study
 T0 = 2_000_000_000_000
 
 
+@pytest.mark.parametrize("retired_action", ["once", "watch"])
+def test_retired_cli_cannot_restart_collection(tmp_path, retired_action):
+    study_path = tmp_path / "study.db"
+    with pytest.raises(SystemExit) as error:
+        study.main([retired_action, "--study", str(study_path)])
+    assert error.value.code == 2
+    assert not study_path.exists()
+
+
 def _source(path):
     db = sqlite3.connect(path)
     db.executescript(

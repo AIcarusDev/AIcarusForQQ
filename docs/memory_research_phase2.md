@@ -1,53 +1,59 @@
-# Phase 2 memory study: source-grounded temporal recall
+# 记忆研究 v2：先验证记住了什么，再检验动态状态是否有额外作用
 
-**Status:** retrospective evaluation protocol draft, 2026-09-29. This study is independent of the running [prospective-memory-v1](prospective_memory_study.md) collector. It does not change bot prompts, memory writes, replies, or v1 labels. No model comparison or ground-truth case set is complete yet.
+**状态（2026-09-29）：设计稿；旧采集器已停止。** 尚无经人工核定的题目、模型成绩或“动态模型有效”的结论。本协议只做离线研究，不改变运行中 bot 的记忆、提示词或回复。代码分支固定为 `codex/latent-state-research`，不合并开发分支新提交。旧 `cmer` 实现已被判不可行，它的失败不自动否定其他事件记忆或动态状态设计。
 
-## Decision this study must support
+## 我们到底要建什么
 
-Can the bot select and use the right past evidence, distinguish identities, and revise an account after later observations, while keeping the answer source-supported and the context budget bounded? The product goal is an evolving memory, which can already be implemented with incremental explicit storage. The research hypothesis is that a persistent learned latent state adds measurable value beyond strong explicit-memory retrieval and reading. Both are planned comparison arms once the cases and labels support a fair test; latent-state research is not conditional on the explicit baseline failing. A simplicial-hole feature is a separate exploratory hypothesis about useful inquiries. The target spans QQ, browser, and future workspace activity; emotion/personality and next-speaker prediction are outside this decision.
+bot 需要把 QQ、浏览器和将来的工作区经历当作可追溯的观察，过后在合适的时刻想起，并随新证据修改理解。它给主模型的输出应是**与当前问题有关的简短记忆和来源**，而不是一串不知真假的“事实”或不可解释的向量。用户说“下周搬家”只证明用户说过这句话；若后来取消，系统应保留前后两次说法及时间；若没有搬家的实际证据，就不能声称已经搬家。
 
-## Evaluation unit and answer contract
+动态隐状态仍是核心研究假设：一个随观察持续更新的内部状态，是否能比持续更新的显式记忆更好地选择相关往事？显式记忆是强对照，不是决定要不要研究动态状态的门槛。单纯复形的“空洞能否提示值得追问的未知”另立实验；不能拿记忆问答成绩替它背书。情绪、性格和下一位发言者预测均不在本轮目标内。
 
-A case is `(source cohort, cutoff, query, permitted evidence, reference judgment)`. The cutoff is the latest observation available to the evaluated system. Each case records:
+## 两个分开的测试任务
 
-- source IDs, platform/session/actor identifiers, event time, approximate first-available time, content hash and modality;
-- the query, task type, relevant source IDs, optional refuting/superseding IDs, and the answer expected *as of the cutoff*;
-- whether the answer concerns **an observed report** ("this user said X"), **an externally observed action/outcome** (tool result or inspected media), or **a world claim** that may remain unverified;
-- one of `supported`, `superseded`, `conflicted`, `ambiguous_identity`, or `insufficient_evidence`, with an `unknown`/abstain answer where appropriate;
-- adjudicator, rubric version, and rationale tied to source IDs. Disagreement is recorded rather than silently forced into a single label.
+| 任务 | 给系统什么 | 系统交什么 | 怎样判断 |
+| --- | --- | --- | --- |
+| A. 有问题时能否正确回忆 | 截止时刻、当前对话和明确的问题，如“这个人此前的计划后来有没有改变？” | 简短回答；引用的原始来源 ID；`已支持／已被更新／有冲突／证据不足` | 人工核定的来源能否支持每个断言，人物、时间和改口是否正确；证据不足时是否克制。 |
+| B. 没人明确提问时，是否该想起 | 一个实际发生的用户消息或 bot 工具结果作为触发点，以及此前可用的经历 | 选择最多几条旧观察，或输出“此处无需记忆”；给出来源 | 不看系统答案的评审者判断这些旧观察是否会实质改善下一步回复或行动；无关的强行回忆算误触发。 |
 
-The result shown to the reader is a concise, query-specific projection of the selected evidence with citations and temporal/conflict status. Full episodes stay in the evidence store. It is not a new persisted `SummaryCard` or a claim that a source report is objectively true.
+任务 A 检验**记忆内容和纠错**，任务 B 检验**自然情境下的提取时机**。两者分开报结果，不能用精心编写的问答题证明 bot 在自然聊天中会主动想起合适的事。QQ `reply_to` 只是“这条消息引用了哪条消息”的原始结构字段，和 @、戳一戳等互动字段同属上下文；不再单独计数为记忆成绩，也不拿未来回复当真值标签。
 
-## Cohorts and leakage boundary
+## 证据边界与现有材料
 
-The initial retrospective source is frozen at `chat_messages.id <= 59889` and `bot_turns.rowid <= 23231`, before prospective collection started. Use read-only source access. Historical `created_at` is only an approximate first-seen time; event timestamps can be earlier. Exclude or flag late-written rows and any case whose pre-cutoff availability cannot be reconstructed. A later edit to `reply_to`, a derived `MemoryEvent`, or a retained prompt snapshot must not appear as if it were available earlier. `cognition` is an interpretation or model feature, never external truth. Historical image originals need the legacy media-reference adapter and explicit missing-media flags; tool results do not prove unobserved background workspace changes.
+- 历史开发材料先限于采集前的 `chat_messages.id <= 59889` 与 `bot_turns.rowid <= 23231`。2026-09-29 已用 SQLite 一致性备份冻结到 Git 忽略的 `data/research_v2/`，文件哈希见本地 `manifest.json`；运行中的数据库此后变化不进入回放。旧前瞻库只供审计，可用于后续独立的时间戳核查，不与历史成绩混算。历史 `created_at` 只是近似首次可见时间；无法重建截止时刻状态的题目不评分。
+- 一条观察保留平台、会话、稳定 actor ID、发生时间、首次可见时间、原始记录 ID、内容哈希、模态和附件哈希。昵称、`reply_to`、@、工具名等保留为字段，但不能靠昵称相同就合并人。跨平台同一人需要额外证据，无法确定就标“身份不明”。
+- QQ 原文、浏览器 `world_xml`、工具调用与返回、可校验的图片原件都可能是证据；bot 的 `cognition`、现有 `MemoryEvents`、图片描述是解释或候选特征，不能替代原件或充当标准答案。历史图片有旧引用格式，必须先解决原件映射；原件缺失时不能把该题算作多模态成功。工作区工具日志只能证明调用及其返回，不能证明未被观察的后台文件变化。音视频和任意文件内容目前没有完整原件链，先计缺失，不纳入可评分题。
+- 每题有一个**截止时刻**。系统索引、更新状态、检索和作答均只能使用截至该时刻已可见的观察；题目设计者为发现改口而看过的后续材料绝不进入系统输入。保存所用来源 ID、哈希、版本、提示词、模型和检索结果，才能复查是否偷看了未来。
 
-Candidate discovery may inspect later material to find interesting cases, but every evaluated system input is rebuilt solely from pre-cutoff evidence. Store candidate-selection method separately from the final human judgment. Keep case manifests and any raw private message excerpts in ignored local research data, never in Git. The tracked protocol contains only schema and aggregate observations.
+## 先做可行性试点，不能把它当成绩
 
-Use chronological development/holdout separation and report day/session concentration. If repeated questions share the same episode, claim, or actor, keep them in the same evaluation cluster; do not count them as independent wins. A retrospective result validates methods, not prospective causal performance.
+从历史快照提出 **24 个候选情境**：跨天回忆、后续改口、身份/词义歧义、必须看图片或浏览器结果，各 6 个；再按固定随机种子从不同日期和会话抽 **12 个自然触发点**，包括预期“无需记忆”的普通时刻。这里的 24/12 是人工检查工作量，不是样本量论证，也不是可以宣称模型胜出的测试集。候选发现方法分别记录：随机抽样、词/向量搜索、人工发现；定向难题与自然抽样分别汇报，不混成总体发生率。
 
-## Case selection and adjudication
+每张本地题卡至少保存：题号和抽样方式、任务 A/B、截止时刻、当前触发记录 ID、问题原文、可用来源 ID/哈希/模态、支持与反驳来源、标准答案或“证据不足”、身份与时间判断、原件缺失项、两位评审者各自的判定及分歧。这样一题判错时可以追溯到哪条观察，而不是只看一个模型自报的“置信度”。题卡和消息原文只存在 Git 忽略目录。
 
-The pilot should include:
+每个情境先检查：截止时刻能否重建、原件能否打开、至少一条支持或反驳来源能否定位、哪些内容仍是未知。任务 A 的题目由看原始材料的人写成截止时刻可能出现的问题；另一名评审者独立核对答案和来源。任务 B 的评审者只看当时触发点及可见历史，先标“需要／可选／不该提起／无法判断”，再给出可用来源；不得看到任一方法的排序。分歧和 `无法判断` 原样保存，不靠多数表决强造真值。没有双人核定的例子可用于调试，不能用于最终性能宣称。
 
-1. **Cross-day episodic recall:** questions about a particular prior utterance, observation, or action, with another similar but irrelevant episode present.
-2. **Temporal update:** two cutoffs around a later correction, cancellation, retraction, or changed plan; ask both what was said earlier and what is most recently supported. Repeated reposts do not count as independent corroboration.
-3. **Identity and sense:** duplicate or changed display names, pronouns, and polysemous terms. Platform actor IDs anchor observed speakers; cross-platform same-person identity needs independent evidence.
-4. **Cross-modal continuity:** cases where a browser/tool result or registered image is necessary; mark cases unsupported if the original artifact is missing.
-5. **Abstention and conflict:** plausible queries with no answer in the available evidence, or multiple incompatible sources that cannot be resolved.
+试点只产出：可核定率、缺失原件率、时间泄漏风险、各类题目数量、两人分歧率和检索候选对已知来源的覆盖率。随后**在查看留出题的方法成绩之前**锁定正式题目数、抽样规则、模型版本、实际成本上限、最低有意义收益和统计方法。此前草稿里的“9 月必须 100 题、每类 20 题、提升 5 个百分点才算好”等数值尚无可行性依据，已撤销。若原始材料不足，结论应是“当前数据不能检验”，而不是改用 `reply_to` 填题。
 
-Direct QQ `reply_to` events can seed some recall cases, but they are neither semantic truth labels nor the only case source. A future explicit reply identifies a message that was later referenced; it does not establish that the message was relevant to the checkpoint's preceding conversation. Use model-assisted or lexical searches only to propose records for inspection; neither may assign semantic ground truth. Blind adjudicators see the original evidence without retrieval scores or system answers. Preserve unresolved cases as `ambiguous` rather than deleting them to inflate accuracy.
+## 可复现的第一轮比较
 
-The first deliverable is a small audited pilot manifest and annotation rubric, followed by a coverage/label-yield report. Set any larger sample target only after that report. No held-out examples are used for prompt, threshold, or model selection.
+任务 A 先在历史材料上比较四层，报告每层带来的增益：①仅时间/来源的朴素检索；②关键词检索加经过验证的语义向量检索；③有来源、人物、时间及改口记录的**持续更新显式记忆**；④在相同显式来源和检索候选之上，用持续更新的内部状态决定取舍。当前项目的记忆召回另列为诊断项；它和已失败的 `cmer` 不能冒充最强对照。任务 B 使用同样的记忆来源，另评“是否召回”和召回的用处。
 
-## Baselines and measurements
+为单独检验第④层，所有方法按相同时间顺序接收同一批原始观察；在每题上让显式方法与动态方法重排**同一批非人工补答案的最多 40 个候选观察**。两者给同一个回答模型的最终证据上限是 **6 个观察单元、连来源和时间合计 1200 个 Unicode 字符**；多模态题最多 **2 张同尺寸原图**。回答模型、问题、当前上下文和提示词相同，每题最多一次回答调用，输出上限 256 token。它们是首轮**试验资源上限**，不是人类记忆定律；试点若证明容纳不下必要的前后证据，要先修订协议、再锁定留出题。记录真实 token、图片、索引/更新调用、延迟和费用，不把相同回答窗口误称为相同总成本。
 
-For a fixed evidence pool, cutoff, query, reader model, and token budget, compare:
+同时做两种比较，避免隐藏问题：**全流程**比较各方法能否自己找到来源；**共享候选的重排**只比较“有了候选后谁选得更好”。如果正确来源根本没进入那 40 个候选，重排模型无法补救，这记为候选覆盖失败。语义模型和回答模型须先确认可用，再把精确版本与参数写进运行清单；旧草稿点名的 `BAAI/bge-m3`、`deepseek-v4-flash-vision-exp` 不是已经验证可用的依赖。
 
-1. Current explicit event recall and a simple chronological/source-aware retrieval control.
-2. A genuine semantic/hybrid retrieval control (not the current local hash embedding fallback), with source and time metadata available to all systems.
-3. Only after the pilot: an isolated Graphiti-like temporal/provenance baseline and/or EMem/HippoRAG-style associative retrieval, chosen by feasibility rather than adopted wholesale.
+动态状态要有三个控制：每题重置状态；打乱此前观察顺序；使用同等近期历史但不保留状态。只有持续更新版本比显式记忆和这些控制都更好，才有理由归因于“持续演进”，而不能只说向量分数变高。训练数据不得含留出题或其后续观察；模型、状态更新规则和输出在看留出结果前冻结。
 
-Separate candidate coverage from ranking quality. Report evidence Recall@k and NDCG/MRR where applicable; source-supported answer accuracy; false identity merges/splits; pre-/post-correction accuracy; correct abstention; unsupported-claim rate; context tokens, latency, and model cost. Inspect errors by task type and source modality. A high rank on explicit replies does not establish update, identity, or multimodal memory ability.
+## 评分和决定下一步的条件
 
-After the pilot and strong explicit baselines, run the pre-registered persistent-state comparison on the same cases if label coverage is sufficient, regardless of whether the baselines are strong or weak. Its incremental benefit must beat matched history/semantic controls; state-reset and order-shuffle ablations should remove any genuine sequence-dependent advantage. If it adds no benefit, report that result rather than redefine the task. A derived simplicial-hole score needs its own useful-inquiry labels and must beat simple structural controls. Freeze model versions and predictions before prospective outcomes arrive. Bot-facing use requires a separate intervention study.
+任务 A 的主分数是**整题证据支持正确率**：每个事实断言都符合截止时刻的来源，引用足以支持结论的人/时间/改口记录；多说未经支持的事实算错。单独报告来源进入候选和前 6 的比例、认错人、漏掉改口、该说不知道却猜测、冲突处理错误，以及成本。任务 B 分开报告被评为“需要”的触发点中找对旧来源的比例、被评为“不该提起”的触发点中强行插入记忆的比例，评审分歧和成本。按会话、日期和事件簇计算成对差异的不确定范围；同一改口链派生的多个问题只算一个事件簇。
+
+试点结束后锁定正式留出集和最低实用收益，再评价动态状态。若它的主分数提升、按事件簇估计的差异区间仍高于零、无依据断言/误触发没有增加，且重置和乱序控制失去该收益，才称有支持动态状态的证据。若收益只来自更大的候选池、额外模型调用或未来信息，结论无效。即使离线成立，也需另做前瞻影子评估和不影响用户的安全验证，才能讨论接入 bot。
+
+单纯复形空洞另行评估：给定截止时刻的“未知”候选，让盲评者判断追问是否有用、是否能回答、是否冒犯或打断当前任务；与随机未知、简单图稀疏度等控制比较。**空洞被计算出来不等于 bot 有好奇心**，其价值必须通过有用提问的结果证明。
+
+## 下一步交付物
+
+1. 已完成历史与旧前瞻库的一次性只读快照；接下来核查图片原件链，记录无法回放的模态。
+2. 建立仅存本地、被 Git 忽略的试点题卡：截止时刻、触发/问题、可用来源、人工判定、分歧和缺失项；公开仓库只保存空白模板和汇总，不提交私人消息。
+3. 完成 24/12 试点和覆盖报告，再冻结正式测试合同。此前不训练“动态模型”，也不启动新采集器。

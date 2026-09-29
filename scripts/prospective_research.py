@@ -1,4 +1,4 @@
-"""Read-only, prospective shadow recorder for memory research.
+"""Retired v1 shadow recorder; its CLI now permits read-only status only.
 
 The collector never imports the bot or writes to its database. Its own SQLite
 file holds immutable observations and predictions plus separately stored labels.
@@ -787,35 +787,13 @@ def single_instance(path: Path) -> Iterator[None]:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=("once", "watch", "status"))
-    parser.add_argument("--source", type=Path, default=SOURCE_DEFAULT)
+    parser.add_argument("action", choices=("status",))
     parser.add_argument("--study", type=Path, default=STUDY_DEFAULT)
-    parser.add_argument("--interval", type=float, default=30)
     args = parser.parse_args(argv)
-    if args.action == "status":
-        if not args.study.is_file():
-            parser.error(f"Study database does not exist: {args.study}")
-        with closing(open_study(args.study, readonly=True)) as study:
-            print(json_text(status(study)))
-        return 0
-    if args.interval < 1:
-        parser.error("--interval must be at least one second")
-    with single_instance(args.study):
-        with closing(open_study(args.study)) as study:
-            with closing(open_source(args.source)) as source:
-                initialize(source, study, args.source)
-            while True:
-                try:
-                    with closing(open_source(args.source)) as source:
-                        collect_once(source, study)
-                    print(json_text({"at_ms": clock_ms(), **status(study)}), flush=True)
-                except (OSError, sqlite3.OperationalError) as exc:
-                    if args.action == "once":
-                        raise
-                    print(f"Collector read failed; retrying: {exc}", file=sys.stderr, flush=True)
-                if args.action == "once":
-                    break
-                time.sleep(args.interval)
+    if not args.study.is_file():
+        parser.error(f"Study database does not exist: {args.study}")
+    with closing(open_study(args.study, readonly=True)) as study:
+        print(json_text(status(study)))
     return 0
 
 
