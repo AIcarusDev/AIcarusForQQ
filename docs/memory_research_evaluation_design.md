@@ -1,6 +1,6 @@
 # 记忆召回的效用评估设计
 
-**状态：2026-09-29，独立对抗审查后的待试点设计；没有方法成绩。** 本文定义怎样比较“在此刻选择哪些记忆”，不预设条目、图、单纯复形或隐状态获胜。总体目标与数据边界见[当前研究协议](memory_research_phase2.md)，审查证据与修正见[对抗审查](memory_research_adversarial_review.md)，先前论文的实际测试见[方法核查](memory_research_literature_methods.md)。
+**状态：2026-09-29，独立对抗审查后的待试点设计；没有方法成绩。** 本文定义怎样比较“在此刻选择哪些记忆”，不预设条目、图、单纯复形或隐状态获胜。总体目标与数据边界见[当前研究协议](memory_research_phase2.md)，审查证据与修正见[对抗审查](memory_research_adversarial_review.md)，先前论文的实际测试见[方法核查](memory_research_literature_methods.md)，新一轮跨学科文献与可量化维度见[评价文献地图](memory_research_evaluation_literature_map.md)。
 
 ## 先承认无法识别的部分
 

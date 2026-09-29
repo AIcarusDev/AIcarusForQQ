@@ -1,6 +1,6 @@
 # 记忆研究当前协议：先定义效用，再比较结构
 
-**状态（2026-09-29）：独立对抗审查后的评价设计，尚无记忆系统胜负结果。** bot 已停止，旧 `reply_to` 采集器停用。本研究留在独立分支 `codex/latent-state-research`，不合并开发分支的新提交。详细合同见[召回效用评估](memory_research_evaluation_design.md)，审查依据与已核实的项目约束见[对抗审查](memory_research_adversarial_review.md)，既有论文实际测过什么见[方法核查](memory_research_literature_methods.md)。
+**状态（2026-09-29）：独立对抗审查后的评价设计，尚无记忆系统胜负结果。** bot 已停止，旧 `reply_to` 采集器停用。本研究留在独立分支 `codex/latent-state-research`，不合并开发分支的新提交。详细合同见[召回效用评估](memory_research_evaluation_design.md)，审查依据与已核实的项目约束见[对抗审查](memory_research_adversarial_review.md)，既有记忆论文的实验见[方法核查](memory_research_literature_methods.md)，跨学科评价维度与量化草案见[评价文献地图](memory_research_evaluation_literature_map.md)。
 
 ## 目标和本次纠正
 
