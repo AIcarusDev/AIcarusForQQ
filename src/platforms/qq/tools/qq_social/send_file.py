@@ -19,6 +19,7 @@ from platforms.qq.session_context import NO_CURRENT_SESSION_ERROR, ensure_sessio
 from tools._async_bridge import run_coroutine_sync
 from tools.contract import ToolArgsModel, ToolContract
 from workspace.config import workspace_enabled
+from workspace.errors import WorkspaceError, WorkspaceErrorCode
 
 
 logger = logging.getLogger("AICQ.qq.send_file")
@@ -514,6 +515,14 @@ def make_handler(
             except FileTransferConfigError:
                 logger.warning("QQ 文件共享目录配置无效", exc_info=True)
                 return {"error": "QQ 文件共享目录配置无效。"}
+            except WorkspaceError as exc:
+                logger.warning("已有 QQ 文件读取失败 code=%s", exc.code.value, exc_info=True)
+                message = (
+                    "指定的 Agent Linux 文件不存在或无法读取，请先检查 path 并确认文件已实际生成。"
+                    if exc.code == WorkspaceErrorCode.PATH_ERROR
+                    else "无法准备 Agent Linux 文件，请检查文件路径或 Linux 电脑状态。"
+                )
+                return {"error": message, "code": exc.code.value}
             except Exception:
                 logger.exception("已有 QQ 文件发送失败")
                 return {"error": "文件发送失败，请检查 QQ 文件传输配置或 Adapter 状态。"}

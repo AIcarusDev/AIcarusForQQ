@@ -14,6 +14,7 @@ import pytest
 from platforms.qq.tools.qq_social import send_file
 from tools import build_tools
 from tools.namespaces import NamespaceRuntimeState, load_namespace_registry
+from workspace.errors import WorkspaceError, WorkspaceErrorCode
 class _LoopThread:
     def __init__(self) -> None:
         self.loop = asyncio.new_event_loop()
@@ -533,5 +534,34 @@ def test_send_file_rejects_incomplete_shared_directory_mapping() -> None:
         assert result["error"]
         assert client.calls == []
         assert workspace.staged == workspace.released == []
+    finally:
+        loop_thread.close()
+
+
+@pytest.mark.parametrize("code", [WorkspaceErrorCode.PATH_ERROR, WorkspaceErrorCode.BROKER_UNAVAILABLE])
+def test_send_file_preserves_workspace_error_code_without_exposing_diagnostics(code) -> None:
+    class FailingWorkspace:
+        @asynccontextmanager
+        async def stage_host_file(self, path, *, staging_root=None):
+            raise WorkspaceError(code, r"private diagnostic C:\Users\secret\payload.bin")
+            yield  # pragma: no cover
+
+    loop_thread = _LoopThread()
+    try:
+        client = _QQClient()
+        handler = send_file.make_handler(
+            client,
+            lambda: SimpleNamespace(conv_type="group", conv_id="123"),
+            FailingWorkspace(),
+            loop_thread.loop,
+        )
+
+        result = handler("/home/agent/8类公共建筑空间案例评析.pptx")
+
+        assert result["error"]
+        assert result["code"] == code.value
+        assert "private diagnostic" not in repr(result)
+        assert "secret" not in repr(result)
+        assert client.calls == []
     finally:
         loop_thread.close()

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import logging
 import uuid
 import wave
@@ -223,8 +224,10 @@ def make_handler(qq_session_provider: Callable[[], Any | None], qq_client: Any) 
             logger.warning("[send_voice] TTS 合成失败", exc_info=True)
             return {"error": "TTS 合成失败"}
 
-        message = [{"type": "record", "data": {"file": str(wav_path)}}]
         try:
+            # The adapter may run in a container without access to host paths.
+            audio_file = "base64://" + base64.b64encode(wav_path.read_bytes()).decode("ascii")
+            message = [{"type": "record", "data": {"file": audio_file}}]
             send_result = run_coroutine_sync(
                 qq_client.send_message(
                     group_id=group_id,
