@@ -133,3 +133,6 @@ archive_tasks: set[asyncio.Task] = set()
 # 唯一全局状态；不随 QQ 会话/焦点切换而分裂。
 namespace_runtime_state: Any = None
 
+# P5 候选记忆适配器单例（仅在 memory.engine == "candidate" 时惰性初始化）
+candidate_memory_adapter: Any = None
+

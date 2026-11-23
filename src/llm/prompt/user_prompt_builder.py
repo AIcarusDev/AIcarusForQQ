@@ -454,12 +454,18 @@ def build_main_user_prompt_sections(
     output_cfg = normalize_output_requirements_config(config.get("output_requirements"))
     now = datetime.now(session._timezone)
     current_time = _format_world_time(now)
-    memory_body = _memory.build_memory_xml(
-        now,
-        recalled_events=session.recalled_events or None,
-        sender_entity=(f"User:qq_{session.last_sender_id}" if session.last_sender_id else ""),
-        nickname_map=session._nick_cache or None,
-    )
+    from memory.candidate_bridge import is_candidate_memory_enabled
+
+    candidate_body = getattr(session, "_candidate_memory_body", None)
+    if is_candidate_memory_enabled(config) and candidate_body is not None:
+        memory_body = str(candidate_body)
+    else:
+        memory_body = _memory.build_memory_xml(
+            now,
+            recalled_events=session.recalled_events or None,
+            sender_entity=(f"User:qq_{session.last_sender_id}" if session.last_sender_id else ""),
+            nickname_map=session._nick_cache or None,
+        )
     world = _build_world_prompt(
         session,
         current_time,

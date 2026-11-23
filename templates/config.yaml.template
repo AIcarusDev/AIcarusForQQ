@@ -236,6 +236,17 @@ tts:
 
 # --- 长期记忆 ---
 memory:
+  engine: "legacy" # "legacy"（旧 B-current 事件库）| "candidate"（P5 候选无损账本+双旁路，独立空库运行、支持一键切回 legacy）
+  # candidate: # 当 engine == "candidate" 时生效（默认开启 T8-1 + C1 + X12）
+  #   db_path: "data/p5_candidate_memory/candidate_memory.db"
+  #   blob_dir: "data/p5_candidate_memory/blobs"
+  #   trace_log_path: "logs/p5_memory_trace.jsonl"
+  #   max_bytes: 1024
+  #   top_k: 5
+  #   presence_render_enabled: true
+  #   presence_max_extra_bytes: 128
+  #   chat_min_quota_ratio: 0.5
+  #   active_window_sec: 600
   auto_archive:
     enabled: true # true = 自动触发记忆归档提取；false = 不触发、不续跑待归档任务
     raw_turn_archive_enabled: false # 是否保留旧的每轮原始聊天窗口归档；默认关闭，主路径使用干净的认知流区间

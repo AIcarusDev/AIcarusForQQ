@@ -1562,6 +1562,11 @@ async def save_chat_message(session_key: str, entry: dict) -> None:
         await _index_qq_file_message(db, session_key, entry, now)
         await db.commit()
 
+    from memory.candidate_bridge import ingest_chat_message_if_enabled, is_candidate_memory_enabled
+    if is_candidate_memory_enabled():
+        import asyncio as _asyncio
+        await _asyncio.to_thread(ingest_chat_message_if_enabled, session_key, entry)
+
 
 def _media_payload_items(images: object) -> list[tuple[str, dict[str, Any]]]:
     """Normalize current and legacy chat image containers."""
@@ -2110,6 +2115,25 @@ async def save_bot_turn(
         )
         await db.commit()
     logger.debug("已保存 bot_turn: turn_id=%s focus=%s/%s", turn_id, focus_type or conv_type, focus_id or conv_id)
+
+    from memory.candidate_bridge import ingest_bot_round_if_enabled, is_candidate_memory_enabled
+    if is_candidate_memory_enabled():
+        import asyncio as _asyncio
+        eff_key = _focus_key or (
+            f"{platform}:{focus_type or conv_type}:{focus_id or conv_id}"
+            if (focus_type or conv_type) and (focus_id or conv_id)
+            else ""
+        )
+        await _asyncio.to_thread(
+            ingest_bot_round_if_enabled,
+            turn_id=turn_id,
+            conv_key=eff_key,
+            conv_type=focus_type or conv_type,
+            conv_id=focus_id or conv_id,
+            result=result,
+            tool_calls_log=tool_calls_log,
+            world_xml=world_xml,
+        )
 
 
 def save_llm_usage_event_sync(

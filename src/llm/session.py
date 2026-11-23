@@ -85,6 +85,8 @@ class ConversationSession:
 
     # Neo-Davidsonian 事件召回（含角色边）：每轮对话前由 prepare_memory_recall() 填充，渲染到 <memory><mem>
     recalled_events: list = field(default_factory=list)
+    _candidate_memory_body: str | None = None
+    _candidate_recall_result: Any = None
     # 记忆召回强度的启动期自适应激活状态；不持久化，随进程当前记忆形态动态生成。
     memory_activation: RecallActivationTracker = field(default_factory=get_global_recall_activation_tracker)
     last_memory_activation_decision: RecallActivationDecision | None = None
@@ -449,6 +451,22 @@ class ConversationSession:
                 max_world_chunks=max_world_chunks,
                 max_cognition_chunks=max_cognition_chunks,
             )
+            from memory.candidate_bridge import is_candidate_memory_enabled, prepare_candidate_recall
+
+            if is_candidate_memory_enabled(app_state.config if hasattr(app_state, "config") else None):
+                self.recalled_events = []
+                self._nick_cache = {}
+                self.last_memory_activation_decision = await asyncio.to_thread(
+                    prepare_candidate_recall,
+                    self,
+                    facets,
+                    evaluate_activation=evaluate_activation,
+                    fallback_query=last_user_text,
+                )
+                return self.last_memory_activation_decision
+
+            self._candidate_memory_body = None
+            self._candidate_recall_result = None
             self.recalled_events = await recall_events_from_facets(
                 sender_entity=sender_entity,
                 context_scope=context_scope,

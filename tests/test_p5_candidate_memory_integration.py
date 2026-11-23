@@ -1,0 +1,268 @@
+"""End-to-end offline smoke tests for P5 candidate memory wiring in AIcarusForQQ."""
+from __future__ import annotations
+
+import asyncio
+import json
+import sqlite3
+import sys
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+ROOT = Path(__file__).resolve().parents[1]
+SRC = ROOT / "src"
+if str(SRC) not in sys.path:
+    sys.path.insert(0, str(SRC))
+
+
+def test_p5_candidate_memory_end_to_end_and_one_click_legacy_rollback(tmp_path, monkeypatch):
+    import app_state
+    import database
+    from llm.prompt.user_prompt_builder import build_main_user_prompt_sections
+    from llm.session import ConversationSession, sessions
+    from memory.candidate_bridge import reset_candidate_memory_adapter
+    from tools.core import recall_memory
+
+    reset_candidate_memory_adapter()
+    orig_db_path = database.DB_PATH
+    orig_config = app_state.config
+    orig_sessions = dict(sessions)
+    orig_flow = app_state.consciousness_flow
+    orig_ns_state = app_state.namespace_runtime_state
+    orig_focus = app_state.current_focus
+
+    aicq_db = tmp_path / "aicq_test.db"
+    cand_db = tmp_path / "p5_cand" / "candidate_memory.db"
+    cand_blobs = tmp_path / "p5_cand" / "blobs"
+    cand_trace = tmp_path / "logs" / "p5_memory_trace.jsonl"
+
+    monkeypatch.setattr(database, "DB_PATH", str(aicq_db))
+    monkeypatch.setattr(app_state, "SELF_NAME", "测试Bot")
+    monkeypatch.setattr(app_state, "TIMEZONE", ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr(app_state, "consciousness_flow", None)
+    monkeypatch.setattr(app_state, "namespace_runtime_state", None)
+    monkeypatch.setattr(app_state, "adapter", None)
+    monkeypatch.setattr(app_state, "GEN", None)
+    monkeypatch.setattr(
+        app_state,
+        "config",
+        {
+            "memory": {
+                "engine": "candidate",
+                "events": {"recall_limit": 5, "world_query_chunks": 4, "cognition_query_chunks": 2},
+                "candidate": {
+                    "db_path": str(cand_db),
+                    "blob_dir": str(cand_blobs),
+                    "trace_log_path": str(cand_trace),
+                    "max_bytes": 1024,
+                    "top_k": 5,
+                    "presence_render_enabled": True,
+                    "presence_max_extra_bytes": 128,
+                    "chat_min_quota_ratio": 0.5,
+                    "active_window_sec": 600.0,
+                },
+            }
+        },
+    )
+
+    try:
+        asyncio.run(database.init_db())
+        sessions.clear()
+
+        s_group_a = ConversationSession()
+        s_group_a._timezone = ZoneInfo("Asia/Shanghai")
+        s_group_a.set_conversation_meta("group", "10001", "群一", member_count=115)
+        sessions[s_group_a.key] = s_group_a
+
+        s_dm = ConversationSession()
+        s_dm._timezone = ZoneInfo("Asia/Shanghai")
+        s_dm.set_conversation_meta("private", "20002", "私聊友")
+        sessions[s_dm.key] = s_dm
+
+        s_group_b = ConversationSession()
+        s_group_b._timezone = ZoneInfo("Asia/Shanghai")
+        s_group_b.set_conversation_meta("group", "30003", "群二", member_count=42)
+        sessions[s_group_b.key] = s_group_b
+
+        async def _ingest_and_recall():
+            # 1. Bypass A: silent message in Group A + visible message in Group A + DM message
+            await database.save_chat_message(
+                s_group_a.key,
+                {
+                    "role": "user",
+                    "message_id": "msg_silent_1",
+                    "sender_id": "u_a1",
+                    "sender_card": "群友甲",
+                    "timestamp": "2026-11-24T01:10:00+08:00",
+                    "content": "群里早点提到的白瓷茶壶暗号881。",
+                },
+            )
+            await database.save_chat_message(
+                s_group_a.key,
+                {
+                    "role": "user",
+                    "message_id": "msg_seen_2",
+                    "sender_id": "u_a2",
+                    "sender_card": "群友乙",
+                    "timestamp": "2026-11-24T01:12:00+08:00",
+                    "content": "我也记住白瓷茶壶要在北门取。",
+                },
+            )
+            await database.save_chat_message(
+                s_dm.key,
+                {
+                    "role": "user",
+                    "message_id": "msg_dm_1",
+                    "sender_id": "20002",
+                    "sender_nickname": "私聊友",
+                    "timestamp": "2026-11-24T01:13:00+08:00",
+                    "content": "私聊确认白瓷茶壶还配了竹托盘。",
+                },
+            )
+
+            # 2. Bypass B: bot turn in Group A observing ONLY msg_seen_2 in world_xml + browser + workspace >20KB + control skip + cognition
+            big_page = "白瓷茶壶鉴赏背景材料 " + ("博物馆展品说明XYZ " * 1600)
+            await database.save_bot_turn(
+                turn_id="turn_p5_1",
+                conv_type="group",
+                conv_id="10001",
+                result={"cognition": "群友正在核对白瓷茶壶的配件和地点", "tools": ["browser.web_extract"]},
+                tool_calls_log=[
+                    {
+                        "namespace": "core",
+                        "function": "runtime_manage",
+                        "call_id": "c0",
+                        "arguments": {"action": "wait"},
+                        "result": {"ok": True},
+                    },
+                    {
+                        "namespace": "browser",
+                        "function": "web_extract",
+                        "call_id": "c1",
+                        "arguments": {"url": "https://example.org/porcelain"},
+                        "result": {"url": "https://example.org/porcelain", "title": "白瓷茶壶图录", "content": big_page},
+                    },
+                    {
+                        "namespace": "workspace",
+                        "function": "read_file",
+                        "call_id": "c2",
+                        "arguments": {"path": "/tmp/porcelain_notes.txt"},
+                        "result": {"path": "/tmp/porcelain_notes.txt", "content": "竹托盘尺寸核对笔记", "ok": True},
+                    },
+                ],
+                world_xml='<world><message id="msg_seen_2" timestamp="刚刚"><content>seen</content></message></world>',
+            )
+
+            # 3. Cross-channel recall in Group B (global, zero isolation)
+            s_group_b.add_to_context(
+                {
+                    "role": "user",
+                    "message_id": "msg_gb_q",
+                    "sender_id": "u_b1",
+                    "sender_name": "群友丙",
+                    "timestamp": "2026-11-24T01:15:00+08:00",
+                    "content": "白瓷茶壶和竹托盘后来定在哪取？",
+                }
+            )
+            passive_decision = await s_group_b.prepare_memory_recall(evaluate_activation=True)
+            assert passive_decision is not None
+            assert passive_decision.activated is False
+            assert passive_decision.reason == "p5_option_a_shadow_only"
+
+            normal_decision = await s_group_b.prepare_memory_recall(evaluate_activation=False)
+            assert normal_decision is None
+            sections = build_main_user_prompt_sections(s_group_b)
+            return sections
+
+        sections = asyncio.run(_ingest_and_recall())
+        mem_root = ET.fromstring(sections.memory)
+        assert mem_root.tag == "memory"
+        mem_nodes = mem_root.findall("mem")
+        assert len(mem_nodes) >= 2
+        assert not any(el.tag == "cog" for el in mem_root)
+        chs = {el.attrib["ch"] for el in mem_nodes}
+        assert "qq/grp:10001" in chs
+        assert "qq/dm:20002" in chs
+        with_by_ch = {el.attrib["ch"]: el.attrib.get("with", "") for el in mem_nodes}
+        assert with_by_ch["qq/grp:10001"].startswith("115p:")
+        assert with_by_ch["qq/dm:20002"] == "2p:私聊友"
+
+        # 4. Active recall_memory tool
+        tool_handler = recall_memory.make_handler(s_group_b)
+        tool_res = tool_handler("白瓷茶壶 图录")
+        assert tool_res["found"] >= 2
+        assert any(item["kind"] == "chat" for item in tool_res["memories"])
+        assert any(item["kind"] == "browser" for item in tool_res["memories"])
+
+        # 5. Observed-by-bot & diagnostic JSONL checks
+        from memory.candidate_bridge import get_candidate_memory_adapter
+
+        adapter = get_candidate_memory_adapter()
+        assert adapter.is_observed_by_bot("chat:qq:group:10001:msg_silent_1") is False
+        assert adapter.is_observed_by_bot("chat:qq:group:10001:msg_seen_2") is True
+        assert adapter.engine.ledger.verify_integrity() is True
+
+        trace_lines = cand_trace.read_text(encoding="utf-8").splitlines()
+        assert len(trace_lines) >= 3
+        last_trace = json.loads(trace_lines[-1])
+        assert 0.0 <= last_trace["with_attr_coverage_ratio"] <= 1.0
+        assert "shadow_activation_strength" in last_trace
+        assert "annotation_slots" in last_trace
+        assert "chat" in last_trace["injected_bytes_by_kind"]
+
+        # 6. Verify AICQ.db stayed untouched by candidate schema & verify 1-click legacy rollback
+        with sqlite3.connect(aicq_db) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            assert "events_v2" not in tables
+
+        before_cand_count = adapter.engine.ledger.count()
+        monkeypatch.setattr(
+            app_state,
+            "config",
+            {
+                "memory": {
+                    "engine": "legacy",
+                    "events": {"recall_limit": 5, "world_query_chunks": 4, "cognition_query_chunks": 2},
+                }
+            },
+        )
+        # Mock legacy recall dependencies so rollback renders cleanly offline
+        import memory as _legacy_memory
+        import platforms.qq.unread as _qq_unread
+
+        monkeypatch.setattr(_qq_unread, "build_unread_info_xml", lambda *_a, **_kw: "")
+
+        async def _fake_load_events(**_kw):
+            return []
+
+        monkeypatch.setattr("memory.repo.events.load_events_for_recall", _fake_load_events)
+        monkeypatch.setattr(database, "get_nicknames_by_qq_ids", lambda _ids: asyncio.sleep(0, result={}))
+
+        async def _legacy_roundtrip():
+            await database.save_chat_message(
+                s_group_a.key,
+                {
+                    "role": "user",
+                    "message_id": "msg_after_rollback",
+                    "sender_id": "u_a1",
+                    "sender_name": "群友甲",
+                    "timestamp": "2026-11-24T01:20:00+08:00",
+                    "content": "切回 legacy 后不应再写候选库。",
+                },
+            )
+            await s_group_b.prepare_memory_recall(evaluate_activation=False)
+            return build_main_user_prompt_sections(s_group_b)
+
+        rollback_sections = asyncio.run(_legacy_roundtrip())
+        assert "<memory>" in rollback_sections.memory
+        assert adapter.engine.ledger.count() == before_cand_count
+        assert _legacy_memory is not None
+    finally:
+        reset_candidate_memory_adapter()
+        sessions.clear()
+        sessions.update(orig_sessions)
+        app_state.config = orig_config
+        app_state.consciousness_flow = orig_flow
+        app_state.namespace_runtime_state = orig_ns_state
+        app_state.current_focus = orig_focus
+        database.DB_PATH = orig_db_path

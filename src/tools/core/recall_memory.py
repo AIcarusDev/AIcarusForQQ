@@ -33,7 +33,12 @@ PARALLEL_KEY = "session_read"
 def make_handler(session: Any) -> Callable:
     def execute(query: str, **kwargs) -> dict:
         import app_state
+        from memory.candidate_bridge import is_candidate_memory_enabled, recall_for_tool
         from memory.recall.recall_query import build_recall_query_facets, recall_events_from_facets
+
+        kw = (query or "").strip()
+        if is_candidate_memory_enabled():
+            return recall_for_tool(kw, session, limit=5)
 
         loop: asyncio.AbstractEventLoop | None = app_state.main_loop
         if loop is None or not loop.is_running():
@@ -50,8 +55,6 @@ def make_handler(session: Any) -> Callable:
         conv_type = getattr(session, "conv_type", "") or ""
         conv_id = getattr(session, "conv_id", "") or ""
         context_scope = f"{conv_type}:qq_{conv_id}" if conv_type and conv_id else ""
-
-        kw = (query or "").strip()
 
         async def _recall() -> list[dict]:
             return await recall_events_from_facets(

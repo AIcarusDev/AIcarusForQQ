@@ -558,3 +558,10 @@ async def shutdown() -> None:
     except Exception:
         logger.warning("[shutdown] 浏览器会话停止异常", exc_info=True)
 
+    try:
+        from memory.candidate_bridge import close_candidate_memory_adapter
+
+        close_candidate_memory_adapter()
+    except Exception:
+        logger.warning("[shutdown] 候选记忆适配器关闭异常", exc_info=True)
+
