@@ -385,6 +385,17 @@ def schedule_sleep_memory_maintenance_for_runtime(
 ) -> dict[str, Any] | None:
     if action != "sleep":
         return None
+    from memory.candidate_bridge import is_candidate_memory_enabled
+
+    if is_candidate_memory_enabled():
+        logger.info("[runtime_manage] sleep 旧记忆维护跳过：candidate 记忆模式已启用")
+        return {
+            "ok": True,
+            "scheduled": False,
+            "completed": False,
+            "skipped": True,
+            "reason": "candidate_memory_enabled",
+        }
     if not _SLEEP_MAINTENANCE_LOCK.acquire(blocking=False):
         logger.info("[runtime_manage] sleep 记忆维护跳过：已有维护正在运行")
         return {

@@ -153,7 +153,6 @@ def ingest_chat_message_if_enabled(
             entry,
             member_count=mc,
             peer_name=pn,
-            observed_by_bot=False,
         )
     except Exception:
         logger.warning("[candidate_bridge] 旁路 A 写入失败 conv=%s", session_key, exc_info=True)
@@ -174,6 +173,7 @@ def ingest_bot_round_if_enabled(
     if not is_candidate_memory_enabled():
         return None
     try:
+        mc, pn = _lookup_session_meta(conv_key) if conv_key else (0, "")
         adapter = get_candidate_memory_adapter()
         return adapter.ingest_bot_round(
             turn_id=turn_id,
@@ -183,6 +183,8 @@ def ingest_bot_round_if_enabled(
             result_summary=result,
             tool_calls_log=tool_calls_log,
             world_xml=world_xml,
+            member_count=mc,
+            peer_name=pn,
         )
     except Exception:
         logger.warning("[candidate_bridge] 旁路 B 写入失败 turn=%s", turn_id, exc_info=True)
@@ -235,10 +237,14 @@ def prepare_candidate_recall(
 
 def recall_for_tool(query: str, session: Any, *, limit: int = 5) -> dict[str, Any]:
     """Execute active recall_memory tool against P5 CandidateMemoryAdapter."""
-    conv_key = str(getattr(session, "key", "") or "")
-    if not conv_key:
-        conv_type = str(getattr(session, "conv_type", "") or "group")
-        conv_id = str(getattr(session, "conv_id", "") or "unknown")
-        conv_key = f"qq:{conv_type}:{conv_id}"
-    adapter = get_candidate_memory_adapter()
-    return adapter.recall_active_tool(conv_key=conv_key, query=query, top_k=limit)
+    try:
+        conv_key = str(getattr(session, "key", "") or "")
+        if not conv_key:
+            conv_type = str(getattr(session, "conv_type", "") or "group")
+            conv_id = str(getattr(session, "conv_id", "") or "unknown")
+            conv_key = f"qq:{conv_type}:{conv_id}"
+        adapter = get_candidate_memory_adapter()
+        return adapter.recall_active_tool(conv_key=conv_key, query=query, top_k=limit)
+    except Exception as exc:
+        logger.warning("[candidate_bridge] recall_for_tool 失败 query=%s", query, exc_info=True)
+        return {"error": f"候选记忆召回失败: {exc}"}

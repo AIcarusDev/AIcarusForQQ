@@ -456,9 +456,8 @@ def build_main_user_prompt_sections(
     current_time = _format_world_time(now)
     from memory.candidate_bridge import is_candidate_memory_enabled
 
-    candidate_body = getattr(session, "_candidate_memory_body", None)
-    if is_candidate_memory_enabled(config) and candidate_body is not None:
-        memory_body = str(candidate_body)
+    if is_candidate_memory_enabled(config):
+        memory_body = str(getattr(session, "_candidate_memory_body", "") or "")
     else:
         memory_body = _memory.build_memory_xml(
             now,

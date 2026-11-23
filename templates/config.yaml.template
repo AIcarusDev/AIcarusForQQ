@@ -236,7 +236,7 @@ tts:
 
 # --- 长期记忆 ---
 memory:
-  engine: "legacy" # "legacy"（旧 B-current 事件库）| "candidate"（P5 候选无损账本+双旁路，独立空库运行、支持一键切回 legacy）
+  engine: "legacy" # "legacy"（旧 B-current 事件库）| "candidate"（P5 候选无损账本+双旁路，独立空库运行、自动屏蔽旧归档与 sleep 维护，支持单行一键切回 legacy）
   # candidate: # 当 engine == "candidate" 时生效（默认开启 T8-1 + C1 + X12）
   #   db_path: "data/p5_candidate_memory/candidate_memory.db"
   #   blob_dir: "data/p5_candidate_memory/blobs"

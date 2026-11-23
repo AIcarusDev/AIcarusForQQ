@@ -266,3 +266,202 @@ def test_p5_candidate_memory_end_to_end_and_one_click_legacy_rollback(tmp_path, 
         app_state.namespace_runtime_state = orig_ns_state
         app_state.current_focus = orig_focus
         database.DB_PATH = orig_db_path
+
+
+def test_p5_candidate_mode_blocks_legacy_archive_and_sleep_maintenance(monkeypatch):
+    import app_state
+    import memory.maintenance.workflow as maint_wf
+    from memory.event_extraction import workflow as extract_wf
+    from tools.core.runtime_manage import schedule_sleep_memory_maintenance_for_runtime
+
+    orig_config = app_state.config
+    maint_calls: list[str] = []
+
+    def _spy_maint(**kwargs):
+        maint_calls.append(str(kwargs.get("trigger", "")))
+        return {"ok": True}
+
+    monkeypatch.setattr(maint_wf, "run_memory_maintenance", _spy_maint)
+    try:
+        # Even if auto_archive & raw_turn_archive_enabled are True in config, candidate mode MUST disable them
+        monkeypatch.setattr(
+            app_state,
+            "config",
+            {
+                "memory": {
+                    "engine": "candidate",
+                    "auto_archive": {"enabled": True, "raw_turn_archive_enabled": True},
+                }
+            },
+        )
+        assert extract_wf._auto_archive_enabled() is False
+        assert extract_wf._raw_turn_archive_enabled() is False
+
+        res = schedule_sleep_memory_maintenance_for_runtime("sleep")
+        assert res is not None
+        assert res["skipped"] is True
+        assert res["reason"] == "candidate_memory_enabled"
+        assert maint_calls == []
+
+        # Switching back to legacy restores config semantics without touching extra flags
+        monkeypatch.setattr(
+            app_state,
+            "config",
+            {
+                "memory": {
+                    "engine": "legacy",
+                    "auto_archive": {"enabled": True, "raw_turn_archive_enabled": False},
+                }
+            },
+        )
+        assert extract_wf._auto_archive_enabled() is True
+        assert extract_wf._raw_turn_archive_enabled() is False
+    finally:
+        app_state.config = orig_config
+
+
+def test_p5_candidate_hot_path_fault_isolation(tmp_path, monkeypatch):
+    import app_state
+    import database
+    import memory as _legacy_memory
+    from llm.prompt.user_prompt_builder import build_main_user_prompt_sections
+    from llm.session import ConversationSession, sessions
+    from memory.candidate_bridge import reset_candidate_memory_adapter
+    from tools.core import recall_memory
+
+    reset_candidate_memory_adapter()
+    orig_db_path = database.DB_PATH
+    orig_config = app_state.config
+    orig_sessions = dict(sessions)
+    orig_flow = app_state.consciousness_flow
+    orig_ns_state = app_state.namespace_runtime_state
+
+    aicq_db = tmp_path / "aicq_fault.db"
+    monkeypatch.setattr(database, "DB_PATH", str(aicq_db))
+    monkeypatch.setattr(app_state, "TIMEZONE", ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr(app_state, "consciousness_flow", None)
+    monkeypatch.setattr(app_state, "namespace_runtime_state", None)
+    monkeypatch.setattr(app_state, "GEN", None)
+    monkeypatch.setattr(
+        app_state,
+        "config",
+        {
+            "memory": {
+                "engine": "candidate",
+                "events": {"recall_limit": 5, "world_query_chunks": 4, "cognition_query_chunks": 2},
+                "candidate": {
+                    "db_path": str(tmp_path / "cand_fault" / "candidate_memory.db"),
+                    "blob_dir": str(tmp_path / "cand_fault" / "blobs"),
+                    "trace_log_path": str(tmp_path / "logs" / "p5_fault.jsonl"),
+                },
+            }
+        },
+    )
+
+    legacy_render_calls: list[bool] = []
+    monkeypatch.setattr(
+        _legacy_memory,
+        "build_memory_xml",
+        lambda *_a, **_kw: legacy_render_calls.append(True) or "<should_not_appear/>",
+    )
+
+    class _ExplodingAdapter:
+        def ingest_chat_message(self, *_a, **_kw):
+            raise RuntimeError("injected_bypass_a_fault")
+
+        def ingest_bot_round(self, *_a, **_kw):
+            raise RuntimeError("injected_bypass_b_fault")
+
+        def recall_for_facets(self, *_a, **_kw):
+            raise RuntimeError("injected_recall_fault")
+
+        def recall_active_tool(self, *_a, **_kw):
+            raise RuntimeError("injected_tool_fault")
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("memory.candidate_bridge.get_candidate_memory_adapter", lambda: _ExplodingAdapter())
+
+    try:
+        asyncio.run(database.init_db())
+        sessions.clear()
+        sess = ConversationSession()
+        sess._timezone = ZoneInfo("Asia/Shanghai")
+        sess.set_conversation_meta("group", "9090", "故障隔离测试群", member_count=20)
+        sess._candidate_memory_body = "stale body from earlier round"
+        sessions[sess.key] = sess
+
+        async def _fault_flow():
+            # Bypass A failure must NOT crash save_chat_message
+            await database.save_chat_message(
+                sess.key,
+                {
+                    "role": "user",
+                    "message_id": "m_f1",
+                    "sender_id": "u_f",
+                    "sender_name": "测试员",
+                    "timestamp": "2026-11-24T02:00:00+08:00",
+                    "content": "验证故障隔离消息",
+                },
+            )
+            # Bypass B failure must NOT crash save_bot_turn
+            await database.save_bot_turn(
+                turn_id="turn_fault_1",
+                conv_type="group",
+                conv_id="9090",
+                result={"cognition": "fault check"},
+                tool_calls_log=[],
+                world_xml="",
+            )
+            # prepare_memory_recall failure MUST clear stale body & never raise (both passive & normal)
+            sess.add_to_context(
+                {
+                    "role": "user",
+                    "message_id": "m_f1",
+                    "sender_id": "u_f",
+                    "sender_name": "测试员",
+                    "timestamp": "2026-11-24T02:00:00+08:00",
+                    "content": "验证故障隔离消息",
+                }
+            )
+            dec = await sess.prepare_memory_recall(evaluate_activation=True)
+            assert dec is None
+            assert sess._candidate_memory_body == ""
+
+            sess._candidate_memory_body = "stale body 2"
+            dec2 = await sess.prepare_memory_recall(evaluate_activation=False)
+            assert dec2 is None
+            assert sess._candidate_memory_body == ""
+
+            # Even without prior prepare_memory_recall (body=None), candidate mode must NEVER fall back to legacy build_memory_xml
+            sess._candidate_memory_body = None
+            sections = build_main_user_prompt_sections(sess)
+            return sections
+
+        sections = asyncio.run(_fault_flow())
+        mem_root = ET.fromstring(sections.memory)
+        assert mem_root.tag == "memory"
+        assert "<should_not_appear" not in sections.memory
+        assert legacy_render_calls == []
+
+        # Verify AICQ.db still persisted the chat_message and bot_turn normally despite candidate faults
+        with sqlite3.connect(aicq_db) as conn:
+            msg_cnt = conn.execute("SELECT COUNT(*) FROM chat_messages").fetchone()[0]
+            turn_cnt = conn.execute("SELECT COUNT(*) FROM bot_turns").fetchone()[0]
+            assert msg_cnt == 1
+            assert turn_cnt == 1
+
+        # Active recall_memory tool failure returns clean error dict without throwing
+        tool_handler = recall_memory.make_handler(sess)
+        tool_err = tool_handler("测试故障")
+        assert "error" in tool_err
+        assert "injected_tool_fault" in tool_err["error"]
+    finally:
+        reset_candidate_memory_adapter()
+        sessions.clear()
+        sessions.update(orig_sessions)
+        app_state.config = orig_config
+        app_state.consciousness_flow = orig_flow
+        app_state.namespace_runtime_state = orig_ns_state
+        database.DB_PATH = orig_db_path

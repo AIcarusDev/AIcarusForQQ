@@ -78,12 +78,18 @@ def _auto_archive_cfg() -> dict[str, Any]:
 
 
 def _auto_archive_enabled() -> bool:
+    from memory.candidate_bridge import is_candidate_memory_enabled
+
+    if is_candidate_memory_enabled():
+        return False
     return bool(_auto_archive_cfg().get("enabled", True))
 
 
 def _raw_turn_archive_enabled() -> bool:
+    if not _auto_archive_enabled():
+        return False
     cfg = _auto_archive_cfg()
-    return bool(cfg.get("enabled", True)) and bool(cfg.get("raw_turn_archive_enabled", False))
+    return bool(cfg.get("raw_turn_archive_enabled", False))
 
 
 async def _ensure_sig_loaded() -> None:

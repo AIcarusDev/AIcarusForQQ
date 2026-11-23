@@ -454,6 +454,8 @@ class ConversationSession:
             from memory.candidate_bridge import is_candidate_memory_enabled, prepare_candidate_recall
 
             if is_candidate_memory_enabled(app_state.config if hasattr(app_state, "config") else None):
+                self._candidate_memory_body = ""
+                self._candidate_recall_result = None
                 self.recalled_events = []
                 self._nick_cache = {}
                 self.last_memory_activation_decision = await asyncio.to_thread(
@@ -490,6 +492,15 @@ class ConversationSession:
             logger.warning("load_events_for_recall 失败，本轮跳过事件召回", exc_info=True)
             self.recalled_events = []
             self.last_memory_activation_decision = None
+            from memory.candidate_bridge import is_candidate_memory_enabled
+
+            if is_candidate_memory_enabled(app_state.config if hasattr(app_state, "config") else None):
+                self._candidate_memory_body = ""
+                self._candidate_recall_result = None
+                self._nick_cache = {}
+                return None
+            self._candidate_memory_body = None
+            self._candidate_recall_result = None
 
         # 预取本轮所有 User:qq_xxx 的昵称
         try:
