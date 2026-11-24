@@ -326,6 +326,10 @@ def _memory_processing_cfg() -> dict[str, Any]:
 
 
 def _event_structuring_enabled() -> bool:
+    from memory.candidate_bridge import is_candidate_memory_enabled
+
+    if is_candidate_memory_enabled():
+        return False
     cfg = _memory_processing_cfg()
     return bool(cfg.get("enabled", False)) and bool(cfg.get("event_structuring_enabled", False))
 

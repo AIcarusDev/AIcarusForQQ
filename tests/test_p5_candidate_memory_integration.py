@@ -465,3 +465,178 @@ def test_p5_candidate_hot_path_fault_isolation(tmp_path, monkeypatch):
         app_state.consciousness_flow = orig_flow
         app_state.namespace_runtime_state = orig_ns_state
         database.DB_PATH = orig_db_path
+
+
+def test_p5_candidate_mode_guards_all_extraction_and_structuring_entrypoints(tmp_path, monkeypatch):
+    import app_state
+    import database
+    from llm.session import ConversationSession
+    from memory.event_extraction import workflow as extract_wf
+    from memory.event_structuring import workflow as struct_wf
+
+    orig_config = app_state.config
+    orig_db_path = database.DB_PATH
+    orig_archive_tasks = app_state.archive_tasks
+    orig_extract_adapter = app_state.event_extraction_adapter
+    orig_proc_adapter = getattr(app_state, "memory_processing_adapter", None)
+    orig_proc_cfg = getattr(app_state, "memory_processing_cfg", None)
+
+    aicq_db = tmp_path / "aicq_guard.db"
+    monkeypatch.setattr(database, "DB_PATH", str(aicq_db))
+    monkeypatch.setattr(app_state, "archive_tasks", set())
+
+    llm_calls: list[str] = []
+    db_writes: list[str] = []
+
+    class _ForbiddenAdapter:
+        def call_simple_text(self, *_a, **kwargs):
+            llm_calls.append(str(kwargs))
+            raise AssertionError("LLM must NOT be called in candidate mode")
+
+    async def _forbidden_enqueue(*_a, **_kw):
+        db_writes.append("enqueue_archive_job")
+        raise AssertionError("enqueue_archive_job must NOT be called in candidate mode")
+
+    async def _forbidden_delete(*_a, **_kw):
+        db_writes.append("delete_archive_job")
+        raise AssertionError("delete_archive_job must NOT be called in candidate mode")
+
+    async def _forbidden_write_event(*_a, **_kw):
+        db_writes.append("write_prompt_event")
+        raise AssertionError("write_prompt_event must NOT be called in candidate mode")
+
+    monkeypatch.setattr(app_state, "event_extraction_adapter", _ForbiddenAdapter())
+    monkeypatch.setattr(app_state, "memory_processing_adapter", _ForbiddenAdapter())
+    monkeypatch.setattr(
+        app_state,
+        "memory_processing_cfg",
+        {"enabled": True, "event_structuring_enabled": True, "generation": {}},
+    )
+    monkeypatch.setattr(
+        app_state,
+        "config",
+        {
+            "memory": {
+                "engine": "candidate",
+                "auto_archive": {"enabled": True, "raw_turn_archive_enabled": True},
+            }
+        },
+    )
+    monkeypatch.setattr(database, "enqueue_archive_job", _forbidden_enqueue)
+    monkeypatch.setattr(database, "delete_archive_job", _forbidden_delete)
+    monkeypatch.setattr("memory.repo.events.write_prompt_event", _forbidden_write_event)
+    monkeypatch.setattr(extract_wf, "_ensure_sig_loaded", lambda: asyncio.sleep(0))
+
+    try:
+        asyncio.run(database.init_db())
+
+        sess = ConversationSession()
+        sess._timezone = ZoneInfo("Asia/Shanghai")
+        sess.set_conversation_meta("group", "8080", "守护测试群", member_count=10)
+        sess.add_to_context(
+            {
+                "role": "user",
+                "message_id": "m_guard_1",
+                "sender_id": "u_g",
+                "sender_name": "测试人",
+                "timestamp": "2026-11-24T03:00:00+08:00",
+                "content": "触发旧提取测试消息",
+            }
+        )
+
+        # Create isolated legacy event rows BEFORE candidate structuring check so load_event_atoms has real rows
+        from memory.repo import events as events_repo
+        from memory.repo.events import ensure_schema, write_event
+
+        monkeypatch.setattr(events_repo, "_SCHEMA_READY", False)
+
+        async def _seed_and_run_guards():
+            await ensure_schema()
+            eid1 = await write_event(
+                event_type="observation",
+                summary="前置事件一",
+                roles=[{"role": "agent", "entity": "self"}],
+                conv_type="qq",
+                conv_id="8080",
+                occurred_at=100,
+            )
+            eid2 = await write_event(
+                event_type="observation",
+                summary="前置事件二",
+                roles=[{"role": "agent", "entity": "self"}],
+                conv_type="qq",
+                conv_id="8080",
+                occurred_at=101,
+            )
+
+            # 1. schedule_cognition_flow_range_extraction skips without scheduling task
+            rounds = [([{"name": "runtime_manage", "args": {"action": "wait"}}], [{"response": {"ok": True}}], {"motive": "思考", "timestamp": 100.0})]
+            sched_ret = extract_wf.schedule_cognition_flow_range_extraction(
+                rounds,
+                coverage_start_seq=1,
+                coverage_end_seq=2,
+            )
+            assert sched_ret is None
+            assert len(app_state.archive_tasks) == 0
+
+            # 2. extract_cognition_flow_range skips cleanly
+            await extract_wf.extract_cognition_flow_range(
+                rounds,
+                coverage_start_seq=1,
+                coverage_end_seq=2,
+            )
+
+            # 3. extract_turn_memories skips cleanly
+            await extract_wf.extract_turn_memories(sess, sender_id="u_g", tool_calls_log=[])
+
+            # 4. _run_event_extraction_job skips cleanly without running LLM or deleting job
+            await extract_wf._run_event_extraction_job(
+                {
+                    "job_id": 999,
+                    "conv_type": "flow",
+                    "conv_id": "cognition_flow_range:1-2",
+                    "conv_name": "Cognition flow range 1-2",
+                    "sender_id": "",
+                    "dialogue": "<task><cognition id='1'>不应执行</cognition></task>",
+                    "signature": "sig1",
+                    "prev_signature": "",
+                    "valid_candidate_ids": [],
+                }
+            )
+            return eid1, eid2
+
+        eid1, eid2 = asyncio.run(_seed_and_run_guards())
+
+        # 5. _event_structuring_enabled & run_event_structuring skip in candidate mode
+        assert struct_wf._event_structuring_enabled() is False
+        stats = struct_wf.run_event_structuring(
+            aicq_db,
+            new_event_ids=[eid2],
+            candidate_event_ids=[eid1],
+            now_ms=200,
+        )
+        assert stats["structuring_mode"] == "disabled"
+        assert stats["links_written"] == 0
+        assert stats["candidate_storylines_staged"] == 0
+        assert llm_calls == []
+        assert db_writes == []
+
+        with sqlite3.connect(aicq_db) as conn:
+            assert conn.execute("SELECT COUNT(*) FROM MemoryEvents").fetchone()[0] == 2
+            assert conn.execute("SELECT COUNT(*) FROM MemoryRelations").fetchone()[0] == 0
+            assert conn.execute("SELECT COUNT(*) FROM MemoryCandidateStorylines").fetchone()[0] == 0
+
+        # Switching back to legacy re-enables _event_structuring_enabled without touching memory_processing_cfg
+        monkeypatch.setattr(
+            app_state,
+            "config",
+            {"memory": {"engine": "legacy", "auto_archive": {"enabled": True}}},
+        )
+        assert struct_wf._event_structuring_enabled() is True
+    finally:
+        app_state.config = orig_config
+        app_state.archive_tasks = orig_archive_tasks
+        app_state.event_extraction_adapter = orig_extract_adapter
+        app_state.memory_processing_adapter = orig_proc_adapter
+        app_state.memory_processing_cfg = orig_proc_cfg
+        database.DB_PATH = orig_db_path

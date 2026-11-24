@@ -161,6 +161,8 @@ def schedule_cognition_flow_range_extraction(
 ) -> None:
     """Schedule memory extraction from the raw cognition-flow range being compressed."""
 
+    if not _auto_archive_enabled():
+        return None
     if not rounds:
         return
     _track_archive_task(
@@ -185,8 +187,7 @@ async def extract_cognition_flow_range(
         import app_state
         from database import enqueue_archive_job
 
-        cfg = _auto_archive_cfg()
-        if not cfg.get("enabled", True):
+        if not _auto_archive_enabled():
             return
 
         task_prompt = _format_cognition_flow_task_xml(
@@ -495,7 +496,7 @@ async def extract_turn_memories(
         from ..repo.events import prefetch_candidates_for_event_extraction as _db_prefetch
 
         cfg = _auto_archive_cfg()
-        if not cfg.get("enabled", True):
+        if not _auto_archive_enabled():
             return
 
         context_turns = int(cfg.get("context_turns", _DEFAULT_CONTEXT_TURNS))
@@ -647,8 +648,8 @@ async def _run_event_extraction_job(payload: dict[str, Any]) -> None:
     from ..repo.events import write_prompt_event as _db_write_prompt_event
 
     cfg = _auto_archive_cfg()
-    if not cfg.get("enabled", True):
-        logger.debug("[event_extraction] auto_archive.enabled=false，保留 job#%d 不执行", int(payload["job_id"]))
+    if not _auto_archive_enabled():
+        logger.debug("[event_extraction] auto_archive 已禁用或处于 candidate 模式，保留 job#%d 不执行", int(payload["job_id"]))
         return
     job_id: int = int(payload["job_id"])
     archive_mode = str(payload.get("archive_mode") or "")
