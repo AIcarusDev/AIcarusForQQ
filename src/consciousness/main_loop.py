@@ -18,6 +18,8 @@ runtime_manage/enter_qq_session 是普通工具，分别由其 handler 内部阻
 """
 
 import asyncio
+import copy
+from dataclasses import replace as dataclass_replace
 import logging
 import threading
 import time as _time
@@ -54,8 +56,91 @@ from .flow import ToolCall, ToolResponse
 
 logger = logging.getLogger("AICQ.consciousness.main")
 
-# 模型连续违规（不调任何工具）时强制注入的兜底休眠时长（分钟）
-EMPTY_TOOL_CALL_FALLBACK_DURATION = 60
+# 模型连续违规（不调任何工具）时的温和重调上限与兜底休眠时长（分钟）
+EMPTY_TOOL_CALL_MAX_RETRIES = 2
+EMPTY_TOOL_CALL_FALLBACK_DURATION = 3
+
+
+def _resolve_empty_tool_call_retry_config(gen: dict | None) -> tuple[int, int]:
+    """Resolve optional GEN overrides for empty tool-call retries and fallback duration."""
+    cfg = gen if isinstance(gen, dict) else {}
+    max_retries = EMPTY_TOOL_CALL_MAX_RETRIES
+    fallback_minutes = EMPTY_TOOL_CALL_FALLBACK_DURATION
+
+    raw_retries = cfg.get("empty_tool_call_max_retries")
+    if isinstance(raw_retries, int) and not isinstance(raw_retries, bool):
+        max_retries = max(0, raw_retries)
+
+    raw_minutes = cfg.get("empty_tool_call_fallback_minutes")
+    if isinstance(raw_minutes, int) and not isinstance(raw_minutes, bool):
+        fallback_minutes = max(1, raw_minutes)
+
+    return max_retries, fallback_minutes
+
+
+def _build_empty_tool_call_retry_generation(base_gen: dict | None, retry_idx: int) -> dict:
+    """Return a deep-copied generation config with sampling perturbation for empty retries."""
+    gen = copy.deepcopy(dict(base_gen or {}))
+    advanced = gen.get("advanced_sampling")
+    if isinstance(advanced, dict) and "presence_penalty" in advanced:
+        pp = advanced.get("presence_penalty")
+        if isinstance(pp, dict):
+            pp["enabled"] = False
+        else:
+            advanced.pop("presence_penalty", None)
+    gen.pop("presence_penalty", None)
+
+    raw_temp = gen.get("temperature", 0.7)
+    base_temp = 0.7
+    if isinstance(raw_temp, (int, float)) and not isinstance(raw_temp, bool):
+        base_temp = float(raw_temp)
+    else:
+        try:
+            base_temp = float(raw_temp)
+        except (TypeError, ValueError):
+            base_temp = 0.7
+    gen["temperature"] = min(1.0, round(base_temp + 0.1 * max(1, retry_idx), 4))
+    return gen
+
+
+def _append_empty_tool_call_nudge(
+    base_output_requirements: str,
+    *,
+    retry_idx: int,
+    max_retries: int,
+) -> str:
+    """Append a transient tail-only reminder requiring an <action> tool call on retry."""
+    if retry_idx <= 1:
+        nudge = (
+            f"\n\n[Retry {retry_idx}/{max_retries}] Your previous response contained only thinking "
+            "and zero tool calls. This round MUST output `<action>` with at least one valid "
+            "`<tool_call>` (for example `send_message` if you want to speak, or "
+            "`runtime_manage` with `{\"action\": \"idle\"}` if you choose to stay silent)."
+        )
+    else:
+        nudge = (
+            f"\n\n[Retry {retry_idx}/{max_retries}] Still no tool call was emitted. "
+            "End internal thinking immediately and emit `<motive>` followed by "
+            "`<action><tool_call>...</tool_call></action>` — call `send_message` to reply, "
+            "or `runtime_manage` (`action=\"idle\"` / `action=\"sleep\"`) to pause silently."
+        )
+    base = str(base_output_requirements or "").rstrip()
+    return f"{base}{nudge}" if base else nudge.lstrip()
+
+
+def _build_empty_tool_call_fallback_guard(*, retry_count: int, minutes: int) -> dict:
+    """Build explicit guard metadata telling cognition_flow this sleep was a system fallback."""
+    attempts = int(retry_count) + 1
+    return {
+        "error": "EMPTY_TOOL_CALL_FALLBACK",
+        "fallback": True,
+        "retry_count": int(retry_count),
+        "minutes": int(minutes),
+        "message": (
+            f"上轮模型连续 {attempts} 次未输出有效工具调用，"
+            f"系统自动短暂停顿了 {int(minutes)} 分钟，并非你主动选择休眠。"
+        ),
+    }
 
 
 # ── 内部辅助 ────────────────────────────────────────────────────────────────
@@ -580,20 +665,10 @@ async def _run_one_round(session, conv_key: str) -> RoundResult:
 
             break
 
-        # ── 模型违规（不调任何工具）重调 1 次，再失败就硬塞 runtime_manage.sleep ────────
+        # ── 模型违规（不调任何工具）温和尾部提示 + 采样微扰重调，仍为空则短暂停顿兜底 ──
         if not result.failed and not result.had_tool_call:
-            logger.warning("[main] 模型未调任何工具，重调一次 conv=%s", conv_key)
-            emit_agent_event(
-                "round_retry",
-                round_id=agent_run_id,
-                reason="no_tool_call",
-                retry_count=1,
-                **agent_context,
-            )
-            generation = dict(app_state.GEN)
-            prompt_sections = build_main_user_prompt_sections(session, generation=generation)
-            chat_log = prompt_sections.world
-            decision_guard_snapshot = build_qq_guard_snapshot(session)
+            max_retries, fallback_minutes = _resolve_empty_tool_call_retry_config(app_state.GEN)
+            retries_used = 0
 
             def retry_current_world_provider():
                 return _build_current_focus_world(session, consume_unread=False)
@@ -601,58 +676,102 @@ async def _run_one_round(session, conv_key: str) -> RoundResult:
             def retry_current_guard_snapshot_provider():
                 return _build_current_focus_guard_snapshot(session)
 
-            tool_collection = _build_tool_collection(session)
-            result2 = await run_in_daemon_thread(
-                app_state.adapter.call_one_round,
-                system_prompt_builder,
-                chat_log,
-                generation,
-                tool_collection,
-                app_state.consciousness_flow,
-                usage_feature="main_round_retry_no_tool",
-                prompt_snapshot_context=_prompt_snapshot_context(
-                    session, conv_key, "main_round_retry_no_tool"
-                ),
-                runtime_stale_checker=stale_checker,
-                current_world_provider=retry_current_world_provider,
-                decision_guard_snapshot=decision_guard_snapshot,
-                current_guard_snapshot_provider=retry_current_guard_snapshot_provider,
-                agent_run_id=agent_run_id,
-                agent_context=agent_context,
-                prompt_sections=prompt_sections,
-                thread_name="main-llm-round-retry",
-            )
-            result2.runtime_reset_epoch = round_epoch
-            result2.agent_run_id = agent_run_id
-            if stale_checker() or getattr(result2, "aborted_by_runtime_reset", False):
+            for retry_idx in range(1, max_retries + 1):
+                logger.warning(
+                    "[main] 模型未调任何工具，尾部提醒+采样微扰重调 (%d/%d) conv=%s",
+                    retry_idx,
+                    max_retries,
+                    conv_key,
+                )
                 emit_agent_event(
-                    "round_error",
+                    "round_retry",
                     round_id=agent_run_id,
-                    error="runtime_reset",
-                    stage="main_round_retry",
+                    reason="no_tool_call",
+                    retry_count=retry_idx,
                     **agent_context,
                 )
-                return maintenance_service.mark_result_aborted_by_reset(result2, round_epoch)
-            if not result2.failed and not result2.had_tool_call:
+                retry_generation = _build_empty_tool_call_retry_generation(app_state.GEN, retry_idx)
+                base_sections = build_main_user_prompt_sections(session, generation=retry_generation)
+                prompt_sections = dataclass_replace(
+                    base_sections,
+                    output_requirements=_append_empty_tool_call_nudge(
+                        base_sections.output_requirements,
+                        retry_idx=retry_idx,
+                        max_retries=max_retries,
+                    ),
+                )
+                chat_log = prompt_sections.world
+                decision_guard_snapshot = build_qq_guard_snapshot(session)
+                tool_collection = _build_tool_collection(session)
+                retry_result = await run_in_daemon_thread(
+                    app_state.adapter.call_one_round,
+                    system_prompt_builder,
+                    chat_log,
+                    retry_generation,
+                    tool_collection,
+                    app_state.consciousness_flow,
+                    usage_feature="main_round_retry_no_tool",
+                    prompt_snapshot_context=_prompt_snapshot_context(
+                        session, conv_key, "main_round_retry_no_tool"
+                    ),
+                    runtime_stale_checker=stale_checker,
+                    current_world_provider=retry_current_world_provider,
+                    decision_guard_snapshot=decision_guard_snapshot,
+                    current_guard_snapshot_provider=retry_current_guard_snapshot_provider,
+                    agent_run_id=agent_run_id,
+                    agent_context=agent_context,
+                    prompt_sections=prompt_sections,
+                    thread_name="main-llm-round-retry",
+                )
+                retry_result.runtime_reset_epoch = round_epoch
+                retry_result.agent_run_id = agent_run_id
+                if stale_checker() or getattr(retry_result, "aborted_by_runtime_reset", False):
+                    emit_agent_event(
+                        "round_error",
+                        round_id=agent_run_id,
+                        error="runtime_reset",
+                        stage="main_round_retry",
+                        **agent_context,
+                    )
+                    return maintenance_service.mark_result_aborted_by_reset(retry_result, round_epoch)
+                result = retry_result
+                retries_used = retry_idx
+                if result.failed or result.had_tool_call:
+                    break
+
+            if not result.failed and not result.had_tool_call:
                 if stale_checker():
-                    return maintenance_service.mark_result_aborted_by_reset(result2, round_epoch)
-                fallback_finished_at = await _synthesize_fallback_sleep(session)
+                    return maintenance_service.mark_result_aborted_by_reset(result, round_epoch)
+                fallback_guard = _build_empty_tool_call_fallback_guard(
+                    retry_count=retries_used,
+                    minutes=fallback_minutes,
+                )
+                fallback_finished_at = await _synthesize_fallback_sleep(
+                    session,
+                    duration=fallback_minutes,
+                    response=fallback_guard,
+                )
                 if stale_checker():
-                    return maintenance_service.mark_result_aborted_by_reset(result2, round_epoch)
-                result2.had_tool_call = True
-                result2.motive = ""
-                result2.request_started_at = None
-                result2.action_finished_at = fallback_finished_at
-                result2.tool_calls_log.append({
+                    return maintenance_service.mark_result_aborted_by_reset(result, round_epoch)
+                result.had_tool_call = True
+                result.motive = ""
+                result.request_started_at = None
+                result.action_finished_at = fallback_finished_at
+                result.tool_calls_log.append({
                     "namespace": "core",
                     "function": "runtime_manage",
                     "arguments": {
                         "action": "sleep",
-                        "minutes": EMPTY_TOOL_CALL_FALLBACK_DURATION,
+                        "minutes": fallback_minutes,
                     },
-                    "result": {"ok": True, "fallback": True},
+                    "result": {
+                        "ok": True,
+                        "fallback": True,
+                        "minutes": fallback_minutes,
+                        "retry_count": retries_used,
+                        "reason": "empty_tool_call_fallback",
+                    },
                 })
-            result = result2
 
     result.runtime_reset_epoch = round_epoch
     result.agent_run_id = agent_run_id
