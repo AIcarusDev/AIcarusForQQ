@@ -8,7 +8,9 @@ import logging
 import os
 import sqlite3
 import threading
+from collections import OrderedDict
 from collections.abc import Iterable, Mapping
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +20,9 @@ logger = logging.getLogger("AICQ.memory.candidate_bridge")
 
 _PROJECT_ROOT = Path(__file__).resolve().parents[2]
 _BRIDGE_LOCK = threading.RLock()
+_MEDIA_META_CACHE_MAX_SIZE = 4096
+_MEDIA_META_CACHE_LOCK = threading.RLock()
+_MEDIA_META_CACHE: OrderedDict[tuple[str, str], dict[str, Any]] = OrderedDict()
 
 
 def _resolve_root_path(raw: str | Path, default_rel: str) -> Path:
@@ -62,6 +67,7 @@ def _build_adapter_from_config(config: Mapping[str, Any] | None = None):
         active_window_sec=float(cand.get("active_window_sec", 600.0)),
         max_inline_blob_bytes=int(cand.get("max_inline_blob_bytes", 256 * 1024)),
         bot_label=bot_label,
+        store_media_coordinates=bool(cand.get("store_media_coordinates", True)),
     )
     return CandidateMemoryAdapter(adapter_cfg)
 
@@ -77,11 +83,100 @@ def get_candidate_memory_adapter():
         return adapter
 
 
+def _clear_media_meta_cache() -> None:
+    """Clear the bounded read-only media metadata LRU cache."""
+    with _MEDIA_META_CACHE_LOCK:
+        _MEDIA_META_CACHE.clear()
+
+
+def _resolve_media_meta(image_ref: str) -> dict[str, Any] | None:
+    """Read-only lookup of media_refs LEFT JOIN media_images in AICQ.db with bounded 4,096-entry LRU cache.
+
+    Strictly read-only (`?mode=ro`), fail-safe on all errors (returns None without blocking ingestion).
+    Only caches resolved `status == "ok"` entries keyed by `(db_path, image_ref)`.
+    """
+    ref = str(image_ref or "").strip()
+    if not ref:
+        return None
+    try:
+        import database
+
+        db_path = str(getattr(database, "DB_PATH", "") or "").strip()
+        if not db_path or not os.path.exists(db_path):
+            return None
+
+        cache_key = (db_path, ref)
+        with _MEDIA_META_CACHE_LOCK:
+            cached = _MEDIA_META_CACHE.get(cache_key)
+            if cached is not None:
+                _MEDIA_META_CACHE.move_to_end(cache_key)
+                return dict(cached)
+
+        uri = Path(db_path).resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=1.0)) as conn:
+            row = conn.execute(
+                """
+                SELECT r.sha256,
+                       r.canonical_ref,
+                       r.status,
+                       i.sha256,
+                       i.mime,
+                       i.width,
+                       i.height,
+                       i.frame_count,
+                       i.source_type
+                FROM media_refs r
+                LEFT JOIN media_images i
+                  ON i.image_ref = COALESCE(r.canonical_ref, r.ref)
+                WHERE r.ref = ?
+                """,
+                (ref,),
+            ).fetchone()
+
+        if row is None:
+            return None
+
+        ref_sha = str(row[0] or "").strip().lower() or None
+        raw_status = str(row[2] or "pending").strip().lower()
+        img_sha = str(row[3] or "").strip().lower() or None
+
+        if img_sha:
+            resolved = {
+                "sha256": img_sha,
+                "mime": row[4],
+                "width": row[5],
+                "height": row[6],
+                "frame_count": row[7],
+                "source_type": row[8],
+                "status": "ok",
+            }
+            with _MEDIA_META_CACHE_LOCK:
+                _MEDIA_META_CACHE[cache_key] = dict(resolved)
+                _MEDIA_META_CACHE.move_to_end(cache_key)
+                while len(_MEDIA_META_CACHE) > _MEDIA_META_CACHE_MAX_SIZE:
+                    _MEDIA_META_CACHE.popitem(last=False)
+            return resolved
+
+        eff_status = "unavailable" if (raw_status == "pending" and ref_sha) else (raw_status or "pending")
+        return {
+            "sha256": None,
+            "mime": None,
+            "width": None,
+            "height": None,
+            "frame_count": None,
+            "source_type": None,
+            "status": eff_status,
+        }
+    except Exception:
+        return None
+
+
 def close_candidate_memory_adapter() -> None:
     """Close and clear the singleton CandidateMemoryAdapter cleanly."""
     with _BRIDGE_LOCK:
         adapter = getattr(app_state, "candidate_memory_adapter", None)
         app_state.candidate_memory_adapter = None
+        _clear_media_meta_cache()
         if adapter is not None:
             try:
                 adapter.close()
@@ -153,6 +248,7 @@ def ingest_chat_message_if_enabled(
             entry,
             member_count=mc,
             peer_name=pn,
+            media_resolver=_resolve_media_meta,
         )
     except Exception:
         logger.warning("[candidate_bridge] 旁路 A 写入失败 conv=%s", session_key, exc_info=True)
@@ -185,6 +281,7 @@ def ingest_bot_round_if_enabled(
             world_xml=world_xml,
             member_count=mc,
             peer_name=pn,
+            media_resolver=_resolve_media_meta,
         )
     except Exception:
         logger.warning("[candidate_bridge] 旁路 B 写入失败 turn=%s", turn_id, exc_info=True)

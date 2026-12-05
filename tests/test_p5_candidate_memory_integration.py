@@ -640,3 +640,337 @@ def test_p5_candidate_mode_guards_all_extraction_and_structuring_entrypoints(tmp
         app_state.memory_processing_adapter = orig_proc_adapter
         app_state.memory_processing_cfg = orig_proc_cfg
         database.DB_PATH = orig_db_path
+
+
+def test_p5_bridge_resolve_media_meta_readonly_lru_and_failsafe(tmp_path, monkeypatch):
+    import database
+    from llm.media import image_store
+    from memory import candidate_bridge
+
+    orig_db_path = database.DB_PATH
+    aicq_db = tmp_path / "aicq_media_meta.db"
+    monkeypatch.setattr(database, "DB_PATH", str(aicq_db))
+    candidate_bridge._clear_media_meta_cache()
+
+    sha_ok_1 = "1" * 64
+    sha_ok_2 = "2" * 64
+    sha_ok_3 = "3" * 64
+    sha_later = "4" * 64
+
+    try:
+        with sqlite3.connect(aicq_db) as conn:
+            conn.executescript(image_store.SCHEMA)
+            conn.execute(
+                """INSERT INTO media_images
+                   (image_ref, sha256, locator, mime, width, height, frame_count, source_type, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                ("261201_c1", sha_ok_1, "/media/c1.jpg", "image/jpeg", 800, 600, 1, "chat", 1700000000000),
+            )
+            conn.execute(
+                """INSERT INTO media_images
+                   (image_ref, sha256, locator, mime, width, height, frame_count, source_type, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                ("261201_c2", sha_ok_2, "/media/c2.gif", "image/gif", 240, 240, 12, "chat", 1700000001000),
+            )
+            conn.execute(
+                """INSERT INTO media_images
+                   (image_ref, sha256, locator, mime, width, height, frame_count, source_type, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                ("261201_c3", sha_ok_3, "/media/c3.png", "image/png", 1280, 720, 1, "browser", 1700000002000),
+            )
+            conn.execute(
+                "INSERT INTO media_refs(ref, sha256, canonical_ref, status) VALUES (?,?,?,?)",
+                ("261201_c1", sha_ok_1, "261201_c1", "ok"),
+            )
+            conn.execute(
+                "INSERT INTO media_refs(ref, sha256, canonical_ref, status) VALUES (?,?,?,?)",
+                ("261201_alias1", sha_ok_1, "261201_c1", "pending"),
+            )
+            conn.execute(
+                "INSERT INTO media_refs(ref, sha256, canonical_ref, status) VALUES (?,?,?,?)",
+                ("261201_c2", sha_ok_2, "261201_c2", "ok"),
+            )
+            conn.execute(
+                "INSERT INTO media_refs(ref, sha256, canonical_ref, status) VALUES (?,?,?,?)",
+                ("261201_c3", sha_ok_3, "261201_c3", "ok"),
+            )
+            conn.execute(
+                "INSERT INTO media_refs(ref, sha256, canonical_ref, status) VALUES (?,?,?,?)",
+                ("261201_failed", None, None, "failed"),
+            )
+            conn.execute(
+                "INSERT INTO media_refs(ref, sha256, canonical_ref, status) VALUES (?,?,?,?)",
+                ("261201_pending", None, None, "pending"),
+            )
+            conn.commit()
+
+        connect_calls: list[tuple[str, bool]] = []
+        real_connect = sqlite3.connect
+
+        def _spy_connect(target, *args, **kwargs):
+            connect_calls.append((str(target), bool(kwargs.get("uri", False))))
+            return real_connect(target, *args, **kwargs)
+
+        monkeypatch.setattr(candidate_bridge.sqlite3, "connect", _spy_connect)
+
+        # 1. Read-only lookup via media_refs LEFT JOIN media_images (including alias ref)
+        meta1 = candidate_bridge._resolve_media_meta("261201_alias1")
+        assert meta1 == {
+            "sha256": sha_ok_1,
+            "mime": "image/jpeg",
+            "width": 800,
+            "height": 600,
+            "frame_count": 1,
+            "source_type": "chat",
+            "status": "ok",
+        }
+        assert len(connect_calls) == 1
+        assert connect_calls[0][1] is True
+        assert "?mode=ro" in connect_calls[0][0]
+
+        # 2. Second lookup hits LRU cache (zero extra SQLite opens) & returns defensive copy
+        meta1["sha256"] = "mutated"
+        meta1_cached = candidate_bridge._resolve_media_meta("261201_alias1")
+        assert meta1_cached is not None and meta1_cached["sha256"] == sha_ok_1
+        assert len(connect_calls) == 1
+
+        # 3. Missing & failed & pending refs degrade cleanly and are NOT poison-cached
+        assert candidate_bridge._resolve_media_meta("261201_missing") is None
+        failed_meta = candidate_bridge._resolve_media_meta("261201_failed")
+        assert failed_meta is not None and failed_meta["sha256"] is None and failed_meta["status"] == "failed"
+
+        pending_meta = candidate_bridge._resolve_media_meta("261201_pending")
+        assert pending_meta is not None and pending_meta["sha256"] is None and pending_meta["status"] == "pending"
+        # Simulate async download finishing for 261201_pending
+        with real_connect(aicq_db) as conn:
+            conn.execute(
+                """INSERT INTO media_images
+                   (image_ref, sha256, locator, mime, width, height, frame_count, source_type, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                ("261201_pending", sha_later, "/media/later.png", "image/png", 320, 240, 1, "chat", 1700000003000),
+            )
+            conn.execute(
+                "UPDATE media_refs SET sha256=?, canonical_ref=?, status='ok' WHERE ref=?",
+                (sha_later, "261201_pending", "261201_pending"),
+            )
+            conn.commit()
+        resolved_later = candidate_bridge._resolve_media_meta("261201_pending")
+        assert resolved_later is not None and resolved_later["sha256"] == sha_later and resolved_later["status"] == "ok"
+
+        # 4. Bounded LRU cache eviction
+        candidate_bridge._clear_media_meta_cache()
+        monkeypatch.setattr(candidate_bridge, "_MEDIA_META_CACHE_MAX_SIZE", 2)
+        assert candidate_bridge._resolve_media_meta("261201_c1")["sha256"] == sha_ok_1
+        assert candidate_bridge._resolve_media_meta("261201_c2")["sha256"] == sha_ok_2
+        assert candidate_bridge._resolve_media_meta("261201_c3")["sha256"] == sha_ok_3
+        assert len(candidate_bridge._MEDIA_META_CACHE) == 2
+        assert (str(aicq_db), "261201_c1") not in candidate_bridge._MEDIA_META_CACHE
+        assert (str(aicq_db), "261201_c2") in candidate_bridge._MEDIA_META_CACHE
+        assert (str(aicq_db), "261201_c3") in candidate_bridge._MEDIA_META_CACHE
+
+        # 5. DB error fail-safe returns None without raising
+        candidate_bridge._clear_media_meta_cache()
+
+        def _broken_connect(*_a, **_kw):
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(candidate_bridge.sqlite3, "connect", _broken_connect)
+        assert candidate_bridge._resolve_media_meta("261201_c1") is None
+
+        monkeypatch.setattr(database, "DB_PATH", str(tmp_path / "does_not_exist.db"))
+        assert candidate_bridge._resolve_media_meta("261201_c1") is None
+    finally:
+        candidate_bridge._clear_media_meta_cache()
+        database.DB_PATH = orig_db_path
+
+
+def test_p5_bridge_media_coordinates_end_to_end_and_legacy_unaffected(tmp_path, monkeypatch):
+    import app_state
+    import database
+    from llm.media import image_store
+    from llm.session import ConversationSession, sessions
+    from memory import candidate_bridge
+
+    candidate_bridge.reset_candidate_memory_adapter()
+    orig_db_path = database.DB_PATH
+    orig_config = app_state.config
+    orig_sessions = dict(sessions)
+
+    aicq_db = tmp_path / "aicq_media_e2e.db"
+    cand_db = tmp_path / "p5_media_cand" / "candidate_memory.db"
+    cand_blobs = tmp_path / "p5_media_cand" / "blobs"
+    cand_trace = tmp_path / "logs" / "p5_media_trace.jsonl"
+
+    sha_chat = "a1" * 32
+    sha_browser = "b2" * 32
+
+    monkeypatch.setattr(database, "DB_PATH", str(aicq_db))
+    monkeypatch.setattr(app_state, "SELF_NAME", "测试Bot")
+    monkeypatch.setattr(app_state, "TIMEZONE", ZoneInfo("Asia/Shanghai"))
+    monkeypatch.setattr(
+        app_state,
+        "config",
+        {
+            "memory": {
+                "engine": "candidate",
+                "candidate": {
+                    "db_path": str(cand_db),
+                    "blob_dir": str(cand_blobs),
+                    "trace_log_path": str(cand_trace),
+                    "store_media_coordinates": True,
+                },
+            }
+        },
+    )
+
+    try:
+        asyncio.run(database.init_db())
+        with sqlite3.connect(aicq_db) as conn:
+            conn.executescript(image_store.SCHEMA)
+            conn.execute(
+                """INSERT INTO media_images
+                   (image_ref, sha256, locator, mime, width, height, frame_count, source_type, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                ("261201_chat1", sha_chat, "/media/chat1.jpg", "image/jpeg", 1080, 1440, 1, "chat", 1700000000000),
+            )
+            conn.execute(
+                "INSERT INTO media_refs(ref, sha256, canonical_ref, status) VALUES (?,?,?,?)",
+                ("261201_chat1", sha_chat, "261201_chat1", "ok"),
+            )
+            conn.execute(
+                """INSERT INTO media_images
+                   (image_ref, sha256, locator, mime, width, height, frame_count, source_type, created_at)
+                   VALUES (?,?,?,?,?,?,?,?,?)""",
+                ("261201_web1", sha_browser, "/media/web1.png", "image/png", 1280, 720, 1, "browser", 1700000001000),
+            )
+            conn.execute(
+                "INSERT INTO media_refs(ref, sha256, canonical_ref, status) VALUES (?,?,?,?)",
+                ("261201_web1", sha_browser, "261201_web1", "ok"),
+            )
+            conn.commit()
+
+        sessions.clear()
+        sess = ConversationSession()
+        sess._timezone = ZoneInfo("Asia/Shanghai")
+        sess.set_conversation_meta("group", "70007", "媒体坐标测试群", member_count=15)
+        sessions[sess.key] = sess
+
+        async def _run_candidate_flow():
+            await database.save_chat_message(
+                sess.key,
+                {
+                    "role": "user",
+                    "message_id": "m_media_1",
+                    "sender_id": "u_m1",
+                    "sender_card": "发图友",
+                    "timestamp": "2026-12-01T10:00:00+08:00",
+                    "content": "看这张云雾照片 \x00261201_chat1:图片\x00",
+                    "content_type": "text",
+                    "content_segments": [
+                        {"type": "text", "text": "看这张云雾照片 "},
+                        {"type": "image", "image_ref": "261201_chat1"},
+                    ],
+                    "images": {
+                        "261201_chat1": {"image_ref": "261201_chat1", "mime": "image/jpeg", "label": "图片"}
+                    },
+                },
+            )
+            await database.save_chat_message(
+                sess.key,
+                {
+                    "role": "user",
+                    "message_id": "m_video_1",
+                    "sender_id": "u_m2",
+                    "sender_card": "视频友",
+                    "timestamp": "2026-12-01T10:02:00+08:00",
+                    "content": "[视频] [语音]",
+                    "content_type": "video",
+                    "content_segments": [
+                        {"type": "video", "label": "视频", "duration": 9.5},
+                        {"type": "voice", "label": "语音", "duration": 2.0},
+                    ],
+                },
+            )
+            await database.save_bot_turn(
+                turn_id="turn_media_bridge_1",
+                conv_type="group",
+                conv_id="70007",
+                result={"cognition": "查看了群友云雾照片并打开了网页截图"},
+                tool_calls_log=[
+                    {
+                        "namespace": "core",
+                        "function": "view_image",
+                        "call_id": "cm1",
+                        "arguments": {"image_ref": "261201_chat1"},
+                        "result": {"ok": True, "image_ref": "261201_chat1", "mime_type": "image/jpeg"},
+                    },
+                    {
+                        "namespace": "browser_use",
+                        "function": "browser_control",
+                        "call_id": "cm2",
+                        "arguments": {"action": "open", "url": "https://example.org/cloud"},
+                        "result": {"ok": True, "url": "https://example.org/cloud", "screenshot_ref": "261201_web1"},
+                    },
+                ],
+                world_xml='<world><message id="m_media_1"><content>ok</content></message></world>',
+            )
+
+        asyncio.run(_run_candidate_flow())
+
+        adapter = candidate_bridge.get_candidate_memory_adapter()
+        assert adapter.config.store_media_coordinates is True
+
+        rec_chat = adapter.engine.get_record(f"chat:{sess.key}:m_media_1")
+        assert rec_chat is not None
+        assert rec_chat.raw_ref_or_text == "看这张云雾照片 [图:图片]"
+        assert "[img:" not in rec_chat.index_text
+        assert rec_chat.metadata["media_sha256s"] == [sha_chat]
+        assert rec_chat.metadata["media_attachments"][0]["width"] == 1080
+        assert rec_chat.metadata["media_attachments"][0]["height"] == 1440
+        assert rec_chat.metadata["media_attachments"][0]["status"] == "ok"
+        assert any(ev.ref_type == "media" and ev.ref_uri == f"media://sha256:{sha_chat}" for ev in rec_chat.evidence_refs)
+
+        rec_vid = adapter.engine.get_record(f"chat:{sess.key}:m_video_1")
+        assert rec_vid is not None
+        assert [a["media_type"] for a in rec_vid.metadata["media_attachments"]] == ["video", "voice"]
+        assert rec_vid.metadata["media_sha256s"] == []
+
+        rec_view = adapter.engine.get_record("tool:turn_media_bridge_1:0")
+        rec_web = adapter.engine.get_record("tool:turn_media_bridge_1:1")
+        assert rec_view is not None and rec_view.metadata["media_sha256s"] == [sha_chat]
+        assert rec_web is not None and rec_web.metadata["media_sha256s"] == [sha_browser]
+        assert adapter.engine.ledger.verify_integrity() is True
+
+        # Legacy mode remains 100% unaffected: zero candidate writes & zero resolver calls
+        before_count = adapter.engine.ledger.count()
+        resolver_called: list[str] = []
+        monkeypatch.setattr(
+            candidate_bridge,
+            "_resolve_media_meta",
+            lambda ref: resolver_called.append(ref) or None,
+        )
+        monkeypatch.setattr(app_state, "config", {"memory": {"engine": "legacy"}})
+
+        async def _run_legacy_flow():
+            await database.save_chat_message(
+                sess.key,
+                {
+                    "role": "user",
+                    "message_id": "m_legacy_img",
+                    "sender_id": "u_leg",
+                    "sender_name": "旧模式友",
+                    "timestamp": "2026-12-01T10:10:00+08:00",
+                    "content": "旧模式图片 \x00261201_chat1:图片\x00",
+                    "images": {"261201_chat1": {"image_ref": "261201_chat1", "mime": "image/jpeg", "label": "图片"}},
+                },
+            )
+
+        asyncio.run(_run_legacy_flow())
+        assert resolver_called == []
+        assert adapter.engine.ledger.count() == before_count
+    finally:
+        candidate_bridge.reset_candidate_memory_adapter()
+        sessions.clear()
+        sessions.update(orig_sessions)
+        app_state.config = orig_config
+        database.DB_PATH = orig_db_path
