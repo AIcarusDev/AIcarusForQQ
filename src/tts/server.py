@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
+import math
 import struct
 import time
 import uuid
@@ -18,6 +19,8 @@ logger = logging.getLogger("AICQ.tts.server")
 PROTOCOL_VERSION = "1.0"
 MAX_TASK_ID_BYTES = 256
 DEFAULT_MAX_CONCURRENT_TASKS_PER_PLUGIN = 8
+MIN_TASK_TIMEOUT = 1.0
+DEFAULT_MAX_TASK_TIMEOUT = 300.0
 AudioChunkCallback = Callable[[str, bytes], Any | Awaitable[Any]]
 
 
@@ -27,6 +30,7 @@ class PluginSession:
     ws: ServerConnection
     audio_format: dict[str, Any]
     llm_schema: dict[str, Any]
+    task_timeout: float | None = None
     max_concurrent_tasks: int = DEFAULT_MAX_CONCURRENT_TASKS_PER_PLUGIN
     last_pong_at: float = field(default_factory=time.monotonic)
     active_tasks: set[str] = field(default_factory=set)
@@ -82,6 +86,7 @@ class TTSServer:
         pong_timeout: float = 75.0,
         register_timeout: float = 10.0,
         max_concurrent_tasks_per_plugin: int = DEFAULT_MAX_CONCURRENT_TASKS_PER_PLUGIN,
+        max_task_timeout: float = DEFAULT_MAX_TASK_TIMEOUT,
     ) -> None:
         self._host = host
         self._port = int(port)
@@ -92,8 +97,9 @@ class TTSServer:
         self._pong_timeout = float(pong_timeout)
         self._register_timeout = float(register_timeout)
         self._max_concurrent_tasks_per_plugin = max(1, int(max_concurrent_tasks_per_plugin))
+        self._max_task_timeout = max(MIN_TASK_TIMEOUT, float(max_task_timeout))
         self._plugins: dict[str, PluginSession] = {}
-        self._pending_tasks: dict[str, asyncio.Future[None]] = {}
+        self._pending_tasks: dict[str, asyncio.Future[dict[str, Any]]] = {}
         self._task_plugins: dict[str, str] = {}
         self._server: Any = None
 
@@ -192,23 +198,40 @@ class TTSServer:
             logger.info("TTS plugin %s reconnected, closing old session", plugin_id)
             await self._cleanup_plugin(plugin_id, RuntimeError("TTS plugin reconnected"))
 
+        task_timeout = self._parse_task_timeout(data.get("task_timeout"))
+
         session = PluginSession(
             plugin_id=plugin_id,
             ws=ws,
             audio_format=data.get("audio_format") if isinstance(data.get("audio_format"), dict) else {},
             llm_schema=data.get("llm_schema") if isinstance(data.get("llm_schema"), dict) else {},
+            task_timeout=task_timeout,
             max_concurrent_tasks=self._max_concurrent_tasks_per_plugin,
         )
         session.start_sender()
         self._plugins[plugin_id] = session
-        await session.send(json.dumps({
+        ack_payload: dict[str, Any] = {
             "type": "register_ack",
             "plugin_id": plugin_id,
             "accepted": True,
             "reason": None,
-        }))
-        logger.info("TTS plugin registered: %s", plugin_id)
+        }
+        if task_timeout is not None:
+            ack_payload["task_timeout"] = task_timeout
+        await session.send(json.dumps(ack_payload))
+        logger.info("TTS plugin registered: %s (task_timeout=%s)", plugin_id, task_timeout)
         return session
+
+    def _parse_task_timeout(self, raw: Any) -> float | None:
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            value = float(raw)
+        except (TypeError, ValueError):
+            return None
+        if not math.isfinite(value) or value <= 0:
+            return None
+        return min(max(value, MIN_TASK_TIMEOUT), self._max_task_timeout)
 
     async def _send_register_ack(self, ws: ServerConnection, accepted: bool, *, reason: str | None) -> None:
         await ws.send(json.dumps({
@@ -233,7 +256,11 @@ class TTSServer:
         if not future or future.done():
             return
         if status == "completed":
-            future.set_result(None)
+            result_meta: dict[str, Any] = {}
+            raw_transcript = data.get("transcript")
+            if isinstance(raw_transcript, str) and raw_transcript.strip():
+                result_meta["transcript"] = raw_transcript.strip()
+            future.set_result(result_meta)
             self._release_task(task_id)
         elif status == "error":
             future.set_exception(
@@ -294,12 +321,13 @@ class TTSServer:
         }))
         return task_id
 
-    async def wait_task(self, task_id: str, timeout: float = 60.0) -> None:
+    async def wait_task(self, task_id: str, timeout: float = 60.0) -> dict[str, Any]:
         future = self._pending_tasks.get(task_id)
         if not future:
             raise KeyError(f"Unknown task_id: {task_id}")
         try:
-            await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
+            result = await asyncio.wait_for(asyncio.shield(future), timeout=timeout)
+            return result if isinstance(result, dict) else {}
         finally:
             self._pending_tasks.pop(task_id, None)
             self._release_task(task_id)
@@ -310,6 +338,7 @@ class TTSServer:
                 "plugin_id": session.plugin_id,
                 "audio_format": session.audio_format,
                 "llm_schema": session.llm_schema,
+                "task_timeout": session.task_timeout,
                 "active_tasks": len(session.active_tasks),
                 "max_concurrent_tasks": session.max_concurrent_tasks,
             }
@@ -324,6 +353,7 @@ class TTSServer:
             "plugin_id": session.plugin_id,
             "audio_format": session.audio_format,
             "llm_schema": session.llm_schema,
+            "task_timeout": session.task_timeout,
             "active_tasks": len(session.active_tasks),
             "max_concurrent_tasks": session.max_concurrent_tasks,
         }
@@ -367,7 +397,7 @@ class TTSServer:
                 session.active_tasks.discard(task_id)
 
     @staticmethod
-    def _consume_unobserved_exception(future: asyncio.Future[None]) -> None:
+    def _consume_unobserved_exception(future: asyncio.Future[Any]) -> None:
         if not future.done() or future.cancelled():
             return
         try:

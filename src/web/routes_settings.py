@@ -94,6 +94,7 @@ _AGENT_PROMPT_SETTINGS_LOCK = threading.RLock()
 SETTINGS_AUXILIARY_API_KEY_NAMES = (
     "TAVILY_API_KEY",
     "QWEATHER_API_KEY",
+    "INSTABOX_API_KEY",
 )
 SETTINGS_AUXILIARY_ENV_NAMES = (
     "QWEATHER_API_HOST",
@@ -1250,6 +1251,7 @@ async def settings_save():
                 max_concurrent_tasks_per_plugin=int(
                     app_state.tts_cfg.get("max_concurrent_tasks_per_plugin", 8)
                 ),
+                max_task_timeout=float(app_state.tts_cfg.get("max_task_timeout", 300)),
             )
             await new_tts_server.start()
             app_state.tts_server = new_tts_server

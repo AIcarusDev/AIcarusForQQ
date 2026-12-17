@@ -371,6 +371,37 @@ def _build_browsing_chat_log(
     )
 
 
+def _build_computer_status_xml() -> str:
+    try:
+        import app_state
+
+        workspace_service = getattr(app_state, "workspace_service", None)
+        if workspace_service is None:
+            return ""
+        getter = getattr(workspace_service, "get_runtime_status_summary", None)
+        if not callable(getter):
+            return ""
+        summary = getter()
+        if not isinstance(summary, dict) or not summary:
+            return ""
+        attrs: list[str] = []
+        for attr_key, summary_key in (
+            ("backend", "backend"),
+            ("state", "state"),
+            ("remaining_minutes", "remaining_run_minutes"),
+            ("cooldown_minutes", "cooldown_remaining_minutes"),
+        ):
+            val = summary.get(summary_key)
+            if val is not None and str(val) != "":
+                attrs.append(f'{attr_key}="{html.escape(str(val), quote=True)}"')
+        hint = html.escape(str(summary.get("hint") or "").strip())
+        attr_str = (" " + " ".join(attrs)) if attrs else ""
+        return f"<computer_status{attr_str}>{hint}</computer_status>"
+    except Exception:
+        logger.debug("构建 computer_status 块失败", exc_info=True)
+        return ""
+
+
 def _build_world_prompt(
     session,
     current_time: str,
@@ -424,6 +455,9 @@ def _build_world_prompt(
         logger.warning("构建浏览器图片确认块失败", exc_info=True)
         confirmation_content = ""
     user_prompt = _append_browser_content_to_world(user_prompt, confirmation_content)
+    computer_status_xml = _build_computer_status_xml()
+    if computer_status_xml:
+        user_prompt = _append_browser_content_to_world(user_prompt, computer_status_xml)
     return user_prompt
 
 

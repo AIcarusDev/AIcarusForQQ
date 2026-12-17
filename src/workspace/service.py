@@ -145,6 +145,16 @@ class WorkspaceService:
         self._staged_directories: set[Path] = set()
         self._closed = False
 
+    def get_runtime_status_summary(self) -> dict[str, Any] | None:
+        getter = getattr(self._backend, "get_runtime_status_summary", None)
+        if not callable(getter):
+            return None
+        try:
+            summary = getter()
+        except Exception:
+            return None
+        return summary if isinstance(summary, dict) else None
+
     def _require_open(self) -> None:
         if self._closed:
             raise WorkspaceError(WorkspaceErrorCode.BROKER_UNAVAILABLE, "computer service is closed")
@@ -164,8 +174,15 @@ class WorkspaceService:
 
             require_workspace_runtime_ready()
 
+    @property
+    def backend(self) -> WorkspaceBackend:
+        return self._backend
+
     def set_terminal_callback(self, callback: TerminalCallback | None) -> None:
         self._terminal_callback = callback
+
+    def get_terminal_callback(self) -> TerminalCallback | None:
+        return self._terminal_callback
 
     async def mark_terminal_delivered(self, command_id: str) -> None:
         """Suppress a future wake event after a terminal result reached the model."""
@@ -209,9 +226,8 @@ class WorkspaceService:
         self._require_open()
         normalized, relative_parts = _agent_home_file_parts(path)
         backend = self._backend
-        from .backend import WslWorkspaceBackend
-
-        if not isinstance(backend, WslWorkspaceBackend):
+        export_fn = getattr(backend, "export_file", None)
+        if not callable(export_fn):
             raise WorkspaceError(
                 WorkspaceErrorCode.BROKER_UNAVAILABLE,
                 "computer backend cannot expose files to the host",
@@ -227,7 +243,7 @@ class WorkspaceService:
             )
         host_path = staging_directory / "payload.bin"
         try:
-            size = await backend.export_file(relative_parts, host_path, timeout=None)
+            size = await export_fn(relative_parts, host_path, timeout=None)
             prepared = WorkspaceHostFile(
                 workspace_path=normalized,
                 host_path=str(host_path),
@@ -254,45 +270,42 @@ class WorkspaceService:
 
         self._require_open()
         _normalized, relative_parts = _agent_home_file_parts(path)
-        from .backend import WslWorkspaceBackend
-
-        if not isinstance(self._backend, WslWorkspaceBackend):
+        import_fn = getattr(self._backend, "import_file", None)
+        if not callable(import_fn):
             raise WorkspaceError(
                 WorkspaceErrorCode.BROKER_UNAVAILABLE,
                 "computer backend cannot import host files",
             )
         await self.ensure_default()
-        return await self._backend.import_file(relative_parts, Path(host_path), timeout=None)
+        return await import_fn(relative_parts, Path(host_path), timeout=None)
 
     async def begin_qq_file_import(self, path: str, expected_size: int):
         """Open a direct binary stream into one Agent-home QQ file."""
 
         self._require_open()
         _normalized, relative_parts = _agent_home_file_parts(path)
-        from .backend import WslWorkspaceBackend
-
-        if not isinstance(self._backend, WslWorkspaceBackend):
+        begin_fn = getattr(self._backend, "begin_qq_file_import", None)
+        if not callable(begin_fn):
             raise WorkspaceError(
                 WorkspaceErrorCode.BROKER_UNAVAILABLE,
                 "computer backend cannot import QQ file streams",
             )
         await self.ensure_default()
-        return await self._backend.begin_qq_file_import(relative_parts, expected_size)
+        return await begin_fn(relative_parts, expected_size)
 
     async def begin_file_import(self, path: str, expected_size: int):
         """Open a generic atomic binary stream into one Agent-home file."""
 
         self._require_open()
         _normalized, relative_parts = _agent_home_file_parts(path)
-        from .backend import WslWorkspaceBackend
-
-        if not isinstance(self._backend, WslWorkspaceBackend):
+        begin_fn = getattr(self._backend, "begin_file_import", None)
+        if not callable(begin_fn):
             raise WorkspaceError(
                 WorkspaceErrorCode.BROKER_UNAVAILABLE,
                 "computer backend cannot import file streams",
             )
         await self.ensure_default()
-        return await self._backend.begin_file_import(relative_parts, expected_size)
+        return await begin_fn(relative_parts, expected_size)
 
     async def qq_file_operation(self, action: str, path: str) -> Mapping[str, Any]:
         """Run a fixed metadata/list/delete operation for one Agent-home path."""
@@ -311,15 +324,14 @@ class WorkspaceService:
                     "path must be inside /home/agent",
                 ) from exc
             relative_parts = tuple(relative.parts)
-        from .backend import WslWorkspaceBackend
-
-        if not isinstance(self._backend, WslWorkspaceBackend):
+        op_fn = getattr(self._backend, "qq_file_operation", None)
+        if not callable(op_fn):
             raise WorkspaceError(
                 WorkspaceErrorCode.BROKER_UNAVAILABLE,
                 "computer backend cannot manage host files",
             )
         await self.ensure_default()
-        return await self._backend.qq_file_operation(action, relative_parts)
+        return await op_fn(action, relative_parts)
 
     async def start_command(
         self,

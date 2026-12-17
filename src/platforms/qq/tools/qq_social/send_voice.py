@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import logging
+import math
 import uuid
 import wave
 from datetime import datetime
@@ -42,10 +44,88 @@ EXTERNALLY_PERCEPTIBLE: bool = True
 TOOL_EFFECT: dict[str, str] = {"surface": "qq", "kind": "session_write"}
 
 
+_WORKER_SCHEMA_PASSTHROUGH_KEYS = (
+    "anyOf",
+    "oneOf",
+    "allOf",
+    "additionalProperties",
+    "minProperties",
+    "maxProperties",
+)
+
+
+def _should_inherit_default_text(worker_schema: dict[str, Any]) -> bool:
+    if worker_schema.get("requires_text") is False or worker_schema.get("text_required") is False:
+        return False
+    if isinstance(worker_schema.get("required"), list):
+        return False
+    for key in ("oneOf", "anyOf"):
+        variants = worker_schema.get(key)
+        if isinstance(variants, list) and variants:
+            return False
+    return True
+
+
+def _build_worker_branch_schema(
+    plugin: dict[str, Any],
+    base_text_schema: dict[str, Any],
+    *,
+    include_plugin_id: bool,
+) -> dict[str, Any]:
+    pid = str(plugin.get("plugin_id") or "").strip()
+    raw_schema = plugin.get("llm_schema")
+    worker_schema = raw_schema if isinstance(raw_schema, dict) else {}
+    raw_props = worker_schema.get("properties")
+    worker_props = raw_props if isinstance(raw_props, dict) else {}
+    inherit_text = _should_inherit_default_text(worker_schema)
+
+    properties: dict[str, Any] = {}
+    if include_plugin_id:
+        desc = str(worker_schema.get("description") or "").strip()
+        pid_desc = f"使用 Worker {pid}：{desc}" if desc else f"使用 Worker {pid}"
+        properties["plugin_id"] = {
+            "type": "string",
+            "const": pid,
+            "description": pid_desc,
+        }
+
+    if inherit_text and "text" not in worker_props:
+        properties["text"] = copy.deepcopy(base_text_schema)
+
+    for key, prop_schema in worker_props.items():
+        if key == "plugin_id" and include_plugin_id:
+            continue
+        properties[key] = copy.deepcopy(prop_schema)
+
+    required: list[str] = []
+    if include_plugin_id:
+        required.append("plugin_id")
+    if inherit_text:
+        required.append("text")
+    raw_required = worker_schema.get("required")
+    if isinstance(raw_required, list):
+        for item in raw_required:
+            if isinstance(item, str) and item.strip() and item not in required:
+                required.append(item)
+
+    branch: dict[str, Any] = {
+        "type": "object",
+        "properties": properties,
+    }
+    if required:
+        branch["required"] = required
+    desc = str(worker_schema.get("description") or "").strip()
+    if desc:
+        branch["description"] = desc
+    for key in _WORKER_SCHEMA_PASSTHROUGH_KEYS:
+        if key in worker_schema:
+            branch[key] = copy.deepcopy(worker_schema[key])
+    return branch
+
+
 def get_declaration(**_kwargs: Any) -> dict:
-    """运行时动态构建工具 schema，聚合所有在线 Worker 的 llm_schema。"""
+    """运行时动态构建工具 schema，按在线 Worker 独立隔离参数契约。"""
     import app_state
-    import copy
 
     decl = copy.deepcopy(TOOL_CONTRACT.declaration())
     tts_server = app_state.tts_server
@@ -56,34 +136,40 @@ def get_declaration(**_kwargs: Any) -> dict:
     if not plugins:
         return decl
 
+    base_text_schema = copy.deepcopy(
+        ((decl.get("parameters") or {}).get("properties") or {}).get("text") or {}
+    )
+
     if len(plugins) == 1:
-        # 单插件：原有行为，直接合并 llm_schema 属性
-        extra_props = (plugins[0].get("llm_schema") or {}).get("properties") or {}
-        decl["parameters"]["properties"].update(extra_props)
+        plugin = plugins[0]
+        branch = _build_worker_branch_schema(
+            plugin,
+            base_text_schema,
+            include_plugin_id=False,
+        )
+        decl["parameters"] = branch
+        worker_desc = str(branch.get("description") or "").strip()
+        if worker_desc:
+            decl["description"] = f"{decl['description']} 当前在线 Worker：{worker_desc}。"
         return decl
 
-    # 多插件：聚合所有 schema，添加 plugin_id 选择参数
-    plugin_ids = [p["plugin_id"] for p in plugins]
-    plugin_desc_parts: list[str] = []
-    merged_props: dict[str, Any] = {}
-    for p in plugins:
-        pid = p["plugin_id"]
-        schema = p.get("llm_schema") or {}
-        desc = schema.get("description") or pid
-        plugin_desc_parts.append(f"{pid}（{desc}）")
-        merged_props.update(schema.get("properties") or {})
-
-    decl["parameters"]["properties"]["plugin_id"] = {
-        "type": "string",
-        "enum": plugin_ids,
-        "description": "选择使用哪个 Worker：" + "；".join(plugin_desc_parts),
+    # 多插件：构建以 plugin_id 为 discriminator 的 Discriminated Union，避免同名参数覆盖和 required 丢失
+    branches = [
+        _build_worker_branch_schema(
+            plugin,
+            base_text_schema,
+            include_plugin_id=True,
+        )
+        for plugin in plugins
+    ]
+    decl["parameters"] = {
+        "type": "object",
+        "discriminator": {"propertyName": "plugin_id"},
+        "oneOf": branches,
     }
-    decl["parameters"]["properties"].update(merged_props)
-    # 多插件时 plugin_id 必填，text 变为可选（歌声合成不需要 text）
-    decl["parameters"]["required"] = ["plugin_id"]
     decl["description"] = (
         "向当前会话发送一条语音消息。"
-        "通过 plugin_id 参数选择使用哪个 Worker，各 Worker 的参数见对应说明。"
+        "通过 plugin_id 参数选择使用哪个 Worker，各 Worker 的参数与必填项见对应分支。"
     )
     return decl
 
@@ -99,20 +185,55 @@ def condition(config: dict) -> bool:
     return True
 
 
+def _select_active_branch(params: dict[str, Any], plugin_id: str | None) -> dict[str, Any] | None:
+    variants = params.get("oneOf")
+    if not isinstance(variants, list) or not variants:
+        return params
+    if not plugin_id:
+        return None
+    for variant in variants:
+        if not isinstance(variant, dict):
+            continue
+        props = variant.get("properties")
+        if not isinstance(props, dict):
+            continue
+        pid_schema = props.get("plugin_id")
+        if isinstance(pid_schema, dict) and pid_schema.get("const") == plugin_id:
+            return variant
+    return None
+
+
 def sanitize_semantic_args(args: dict[str, Any]) -> tuple[dict[str, Any], list[str], str | None]:
     changes: list[str] = []
-    # 根据当前动态 schema 判断 text 是否必填，避免硬编码插件 ID
+    repaired = args
+
+    raw_plugin_id = repaired.get("plugin_id")
+    plugin_id: str | None = None
+    if isinstance(raw_plugin_id, str):
+        trimmed_pid = raw_plugin_id.strip()
+        if trimmed_pid != raw_plugin_id:
+            repaired = dict(repaired)
+            repaired["plugin_id"] = trimmed_pid
+            changes.append("trimmed plugin_id")
+        plugin_id = trimmed_pid or None
+
     decl = get_declaration()
-    required = (decl.get("parameters") or {}).get("required") or []
+    params = decl.get("parameters") or {}
+    branch = _select_active_branch(params, plugin_id)
+    if branch is None:
+        return repaired, changes, None
+
+    required = branch.get("required") or []
     if "text" in required:
-        text = str(args.get("text") or "").strip()
+        text = str(repaired.get("text") or "").strip()
         if not text:
-            return args, changes, "text is empty"
-        if text != args.get("text"):
-            args = dict(args)
-            args["text"] = text
+            return repaired, changes, "text is empty"
+        if text != repaired.get("text"):
+            if repaired is args:
+                repaired = dict(repaired)
+            repaired["text"] = text
             changes.append("trimmed text")
-    return args, changes, None
+    return repaired, changes, None
 
 
 def _tts_cache_dir() -> Path:
@@ -144,6 +265,20 @@ def _wav_duration_seconds(wav_path: Path) -> float:
         return wav_file.getnframes() / frame_rate
 
 
+def _resolve_task_timeout(tts_cfg: dict[str, Any], plugin_info: dict[str, Any] | None = None) -> float:
+    default_timeout = max(1.0, float(tts_cfg.get("task_timeout", 60) or 60))
+    max_timeout = max(1.0, float(tts_cfg.get("max_task_timeout", 300) or 300))
+    raw_worker_timeout = (plugin_info or {}).get("task_timeout")
+    if raw_worker_timeout is not None and not isinstance(raw_worker_timeout, bool):
+        try:
+            worker_timeout = float(raw_worker_timeout)
+        except (TypeError, ValueError):
+            worker_timeout = None
+        if worker_timeout is not None and math.isfinite(worker_timeout) and worker_timeout > 0:
+            return min(max(worker_timeout, 1.0), max_timeout)
+    return default_timeout
+
+
 async def _synthesize_to_wav(text: str, *, plugin_id: str | None = None, **kwargs: Any) -> tuple[Path, str, dict[str, Any]]:
     import app_state
 
@@ -161,9 +296,10 @@ async def _synthesize_to_wav(text: str, *, plugin_id: str | None = None, **kwarg
     if plugin_info is None:
         raise RuntimeError(f"TTS Worker {resolved_id!r} 不在线")
 
+    effective_timeout = _resolve_task_timeout(tts_cfg, plugin_info)
     task_id = await tts_server.dispatch_task(resolved_id, text, kwargs or {})
     try:
-        await tts_server.wait_task(task_id, timeout=float(tts_cfg.get("task_timeout", 60)))
+        task_meta = await tts_server.wait_task(task_id, timeout=effective_timeout)
         pcm = bytes(app_state.tts_audio_buffers.pop(task_id, b""))
     except Exception:
         app_state.tts_audio_buffers.pop(task_id, None)
@@ -173,7 +309,10 @@ async def _synthesize_to_wav(text: str, *, plugin_id: str | None = None, **kwarg
         raise RuntimeError("TTS Worker 未返回音频数据")
 
     wav_path = _write_pcm_wav(pcm, plugin_info.get("audio_format") or {})
-    return wav_path, resolved_id, plugin_info
+    result_info = dict(plugin_info)
+    if isinstance(task_meta, dict) and isinstance(task_meta.get("transcript"), str):
+        result_info["transcript"] = task_meta["transcript"]
+    return wav_path, resolved_id, result_info
 
 
 def make_handler(qq_session_provider: Callable[[], Any | None], qq_client: Any) -> Callable:
@@ -213,11 +352,21 @@ def make_handler(qq_session_provider: Callable[[], Any | None], qq_client: Any) 
         if conv_type not in {"group", "private", "temp"}:
             return {"error": f"当前会话类型不支持发送 QQ 语音: {conv_type or 'unknown'}"}
 
+        tts_cfg = app_state.tts_cfg or {}
+        target_plugin_info: dict[str, Any] | None = None
+        tts_server = getattr(app_state, "tts_server", None)
+        if tts_server is not None:
+            preferred_id = plugin_id or str(tts_cfg.get("default_plugin_id") or "").strip() or None
+            resolved_preview_id = tts_server.select_plugin_id(preferred_id)
+            if resolved_preview_id:
+                target_plugin_info = tts_server.get_plugin_info(resolved_preview_id)
+        sync_timeout = _resolve_task_timeout(tts_cfg, target_plugin_info) + 5
+
         try:
             wav_path, plugin_id, plugin_info = run_coroutine_sync(
                 _synthesize_to_wav(text, plugin_id=plugin_id, **kwargs),
                 loop,
-                timeout=float((app_state.tts_cfg or {}).get("task_timeout", 60)) + 5,
+                timeout=sync_timeout,
             )
             duration_seconds = _wav_duration_seconds(wav_path)
         except Exception:
@@ -252,6 +401,13 @@ def make_handler(qq_session_provider: Callable[[], Any | None], qq_client: Any) 
             real_id = f"failed_{uuid.uuid4().hex[:8]}"
             content_type = "send_failed"
 
+        raw_transcript = plugin_info.get("transcript") if isinstance(plugin_info, dict) else None
+        transcript = (
+            raw_transcript.strip()
+            if isinstance(raw_transcript, str) and raw_transcript.strip()
+            else text
+        )
+
         entry = {
             "role": "bot",
             "message_id": real_id,
@@ -259,10 +415,10 @@ def make_handler(qq_session_provider: Callable[[], Any | None], qq_client: Any) 
             "sender_name": session._qq_name or "",
             "sender_role": "",
             "timestamp": now_ts,
-            "content": text,
+            "content": transcript,
             "content_type": content_type,
             "content_segments": [
-                {"type": "voice", "duration": duration_seconds, "transcript": text},
+                {"type": "voice", "duration": duration_seconds, "transcript": transcript},
             ],
         }
         session.add_to_context(entry)
@@ -286,6 +442,8 @@ def make_handler(qq_session_provider: Callable[[], Any | None], qq_client: Any) 
             "audio_format": plugin_info.get("audio_format") or {},
             "duration": duration_seconds,
         }
+        if transcript:
+            result["transcript"] = transcript
         if content_type != "voice":
             result["error"] = format_adapter_error(
                 getattr(qq_client, "last_api_error", None),

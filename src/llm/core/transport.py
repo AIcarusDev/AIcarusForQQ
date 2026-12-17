@@ -467,6 +467,79 @@ def _create_non_streaming_chat_completion(
     )
 
 
+def _attach_ephemeral_cache_control(message: Any) -> Any:
+    """Return a copy of one chat message with Anthropic ephemeral cache_control."""
+    if not isinstance(message, dict):
+        return None
+    content = message.get("content")
+    if isinstance(content, str):
+        if not content.strip():
+            return None
+        updated = dict(message)
+        updated["content"] = [
+            {
+                "type": "text",
+                "text": content,
+                "cache_control": {"type": "ephemeral"},
+            }
+        ]
+        return updated
+    if isinstance(content, list):
+        parts = list(content)
+        for idx in range(len(parts) - 1, -1, -1):
+            part = parts[idx]
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text" and not str(part.get("text") or "").strip():
+                continue
+            annotated = dict(part)
+            annotated["cache_control"] = {"type": "ephemeral"}
+            parts[idx] = annotated
+            updated = dict(message)
+            updated["content"] = parts
+            return updated
+    return None
+
+
+def apply_openkodo_claude_cache_control(all_messages: list) -> list:
+    """Annotate stable prefix + history breakpoints for OpenKodo Claude caching."""
+    if not isinstance(all_messages, list) or len(all_messages) < 2:
+        return all_messages
+
+    # Keep the dynamic tail (current world / user turn, plus optional assistant prefill)
+    # uncached, and place breakpoints on the stable prefix and latest history message.
+    last_msg = all_messages[-1] if isinstance(all_messages[-1], dict) else {}
+    last_cacheable_idx = (
+        len(all_messages) - 3
+        if last_msg.get("role") == "assistant" and len(all_messages) >= 3
+        else len(all_messages) - 2
+    )
+    if last_cacheable_idx < 0:
+        return all_messages
+
+    first_msg = all_messages[0] if isinstance(all_messages[0], dict) else {}
+    stable_idx = 1 if first_msg.get("role") == "system" and last_cacheable_idx >= 1 else 0
+    candidate_indices: list[int] = [stable_idx]
+    if last_cacheable_idx > stable_idx:
+        candidate_indices.append(last_cacheable_idx)
+
+    messages = list(all_messages)
+    annotated_indices: set[int] = set()
+    for target_idx in candidate_indices:
+        for idx in range(target_idx, -1, -1):
+            if idx in annotated_indices:
+                break
+            candidate = messages[idx]
+            if not isinstance(candidate, dict) or candidate.get("role") not in {"system", "user"}:
+                continue
+            annotated = _attach_ephemeral_cache_control(candidate)
+            if annotated is not None:
+                messages[idx] = annotated
+                annotated_indices.add(idx)
+                break
+    return messages
+
+
 def _looks_like_chat_completion(response: Any) -> bool:
     return hasattr(response, "choices") and not hasattr(response, "__next__")
 
@@ -573,6 +646,7 @@ class OpenAICompatClient:
         self.model = model
         self.provider = provider_name
         self.vision_enabled = bool(cfg.get("vision", True))
+        self._is_openkodo: bool = "api.openkodo.dev" in (base_url or "").lower()
         self._thinking_control: str = provider_cfg.get("thinking_control", "enable_thinking")
         self._model_thinking_controls: dict[str, str] = dict(
             provider_cfg.get("model_thinking_controls") or {}
@@ -582,6 +656,7 @@ class OpenAICompatClient:
         )
 
     def normalize_generation(self, gen: dict) -> dict:
+        model = getattr(self, "model", "")
         thinking_control = resolve_model_thinking_control(
             {
                 "thinking_control": getattr(
@@ -591,13 +666,21 @@ class OpenAICompatClient:
                     self, "_model_thinking_controls", {}
                 ),
             },
-            getattr(self, "model", ""),
+            model,
         )
-        return normalize_generation_for_provider(
+        normalized = normalize_generation_for_provider(
             gen,
             thinking_control=thinking_control,
-            model=getattr(self, "model", ""),
+            model=model,
         )
+        if (
+            getattr(self, "_is_openkodo", False)
+            and str(model or "").strip().lower().startswith("claude-")
+        ):
+            # OpenKodo's Claude upstream rejects non-1.0 temperature with 400
+            # even when reasoning_effort="none".
+            normalized["temperature"] = 1.0
+        return normalized
 
     def list_models(self) -> list[str]:
         """返回该 provider 可用的模型 ID 列表。"""
@@ -606,6 +689,14 @@ class OpenAICompatClient:
             return sorted(model.id for model in page.data)
         except Exception:
             return []
+
+    def _prepare_messages_for_request(self, all_messages: list) -> list:
+        if (
+            getattr(self, "_is_openkodo", False)
+            and str(getattr(self, "model", "")).strip().lower().startswith("claude-")
+        ):
+            return apply_openkodo_claude_cache_control(all_messages)
+        return all_messages
 
     def create_chat_completion(
         self,
@@ -627,7 +718,7 @@ class OpenAICompatClient:
         return create_streamed_chat_completion(
             self.client,
             provider=self.provider,
-            all_messages=all_messages,
+            all_messages=self._prepare_messages_for_request(all_messages),
             create_kwargs=request_kwargs,
             on_text_delta=on_text_delta,
             on_reasoning_delta=on_reasoning_delta,
@@ -651,7 +742,7 @@ class OpenAICompatClient:
         return _create_chat_completion_with_transient_retry(
             self.client,
             provider=self.provider,
-            all_messages=all_messages,
+            all_messages=self._prepare_messages_for_request(all_messages),
             request_kwargs=prepare_streaming_create_kwargs(request_kwargs),
         )
 

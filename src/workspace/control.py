@@ -20,8 +20,10 @@ import psutil
 from .config import (
     DEFAULT_CONTAINER_NAME,
     DEFAULT_DISTRO_NAME,
+    InstaBoxConfig,
     PROTOCOL_VERSION,
     WorkspaceProvisionConfig,
+    workspace_backend_type,
 )
 
 
@@ -235,6 +237,8 @@ class WorkspaceObservedState:
     egress_firewall_ready: bool = False
     browser_tunnel_ready: bool = False
     error: str = ""
+    backend: str = "wsl"
+    instabox: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -368,7 +372,140 @@ class WorkspaceControlPlane:
             return [], output
         return [line.strip() for line in output.splitlines() if line.strip()], ""
 
+    def _probe_instabox(self, config: WorkspaceProvisionConfig) -> WorkspaceObservedState:
+        from .instabox_backend import _parse_iso_datetime, build_instabox_probe_sync
+        from .instabox_helper import REMOTE_HELPER_VERSION
+
+        probe = build_instabox_probe_sync(config.instabox)
+        if not probe.get("ok"):
+            state = str(probe.get("state") or "failed")
+            return WorkspaceObservedState(
+                state=state,
+                built=False,
+                path_locked=False,
+                distro_exists=False,
+                image_exists=False,
+                container_exists=False,
+                container_running=False,
+                managed=True,
+                partial_install=False,
+                partial_repair_mode="",
+                actual_install_location="",
+                install_location_matches=True,
+                protocol_version=PROTOCOL_VERSION if state != "not_configured" else None,
+                broker_version=f"instabox-{REMOTE_HELPER_VERSION[:8]}",
+                installed_resources=None,
+                pending_changes=[],
+                isolated_network_ready=True,
+                egress_firewall_ready=True,
+                browser_tunnel_ready=config.instabox.browser_tunnel_enabled,
+                error=str(probe.get("error") or ""),
+                backend="instabox",
+                instabox={
+                    "configured": state != "not_configured",
+                    "machine_id": config.instabox.machine_id,
+                    "remote_home": config.instabox.remote_home,
+                },
+            )
+
+        machine = probe.get("machine") if isinstance(probe.get("machine"), Mapping) else {}
+        machine_state = str(machine.get("state") or "unknown")
+        runtime = machine.get("runtime") if isinstance(machine.get("runtime"), Mapping) else {}
+        runtime_ready = bool(runtime.get("ready"))
+        spec = machine.get("spec") if isinstance(machine.get("spec"), Mapping) else {}
+        template = machine.get("template") if isinstance(machine.get("template"), Mapping) else {}
+        now_utc = datetime.now(UTC)
+
+        cooldown_until = _parse_iso_datetime(machine.get("cooldownUntil"))
+        in_cooldown = bool(cooldown_until is not None and cooldown_until > now_utc)
+        run_started_at = _parse_iso_datetime(machine.get("runStartedAt"))
+        raw_max_run = machine.get("maxRunMinutes")
+        try:
+            max_run_minutes = int(raw_max_run) if raw_max_run is not None else None
+        except (TypeError, ValueError):
+            max_run_minutes = None
+        elapsed_run_minutes: float | None = None
+        remaining_run_minutes: float | None = None
+        if machine_state == "running" and run_started_at is not None:
+            elapsed_run_minutes = max(0.0, (now_utc - run_started_at).total_seconds() / 60.0)
+            if max_run_minutes is not None and max_run_minutes > 0:
+                remaining_run_minutes = max(0.0, float(max_run_minutes) - elapsed_run_minutes)
+
+        error_text = ""
+        if in_cooldown:
+            ui_state = "cooldown"
+            left_s = int(max(0.0, (cooldown_until - now_utc).total_seconds()))
+            error_text = f"沙箱处于冷却期（剩余约 {max(1, (left_s + 59) // 60)} 分钟），冷却结束前无法唤醒。"
+        elif machine_state == "running" and runtime_ready:
+            ui_state = "ready"
+        elif machine_state == "running":
+            ui_state = "starting"
+            if runtime.get("hostUnreachable"):
+                ui_state = "failed"
+                error_text = "InstaBox 宿主机暂时不可达，请稍后重试。"
+        elif machine_state in {"suspended", "stopped", "starting", "resuming", "suspending", "stopping", "creating"}:
+            ui_state = machine_state
+        else:
+            ui_state = "failed"
+            last_err = machine.get("lastError") if isinstance(machine.get("lastError"), Mapping) else {}
+            error_text = str(last_err.get("message") or f"沙箱状态异常: {machine_state}")
+
+        installed_resources: dict[str, int] | None = None
+        if spec:
+            installed_resources = {
+                "cpus": int(spec.get("vcpus") or 0),
+                "memory_gib": max(0, int(spec.get("memMiB") or 0) // 1024),
+                "disk_gib": int(spec.get("dataDiskGiB") or spec.get("diskGiB") or 0),
+            }
+
+        instabox_summary = {
+            "configured": True,
+            "machine_id": str(machine.get("id") or config.instabox.machine_id),
+            "machine_name": str(machine.get("name") or ""),
+            "machine_state": machine_state,
+            "runtime_ready": runtime_ready,
+            "free": bool(machine.get("free", False)),
+            "guest_user": str(machine.get("guestUser") or "user"),
+            "template": str(template.get("slug") or template.get("name") or ""),
+            "remote_home": config.instabox.remote_home,
+            "run_started_at": machine.get("runStartedAt"),
+            "max_run_minutes": max_run_minutes,
+            "elapsed_run_minutes": round(elapsed_run_minutes, 1) if elapsed_run_minutes is not None else None,
+            "remaining_run_minutes": round(remaining_run_minutes, 1) if remaining_run_minutes is not None else None,
+            "auto_suspend_after_seconds": machine.get("autoSuspendAfterSeconds"),
+            "auto_suspended_at": machine.get("autoSuspendedAt"),
+            "cooldown_until": machine.get("cooldownUntil"),
+            "cooldown_reason": str(machine.get("cooldownReason") or ""),
+            "in_cooldown": in_cooldown,
+        }
+        return WorkspaceObservedState(
+            state=ui_state,
+            built=machine_state not in {"deleted", "deleting", ""},
+            path_locked=False,
+            distro_exists=True,
+            image_exists=True,
+            container_exists=machine_state not in {"deleted", "deleting", ""},
+            container_running=machine_state == "running" and runtime_ready,
+            managed=True,
+            partial_install=False,
+            partial_repair_mode="",
+            actual_install_location="",
+            install_location_matches=True,
+            protocol_version=PROTOCOL_VERSION,
+            broker_version=f"instabox-{REMOTE_HELPER_VERSION[:8]}",
+            installed_resources=installed_resources,
+            pending_changes=[],
+            isolated_network_ready=True,
+            egress_firewall_ready=True,
+            browser_tunnel_ready=config.instabox.browser_tunnel_enabled,
+            error=error_text,
+            backend="instabox",
+            instabox=instabox_summary,
+        )
+
     def probe(self, config: WorkspaceProvisionConfig) -> WorkspaceObservedState:
+        if config.backend == "instabox":
+            return self._probe_instabox(config)
         names, list_error = self._distro_names()
         if DEFAULT_DISTRO_NAME.casefold() not in {name.casefold() for name in names}:
             return WorkspaceObservedState(
@@ -645,6 +782,14 @@ class WorkspaceControlPlane:
         job: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         observed = observed or self.probe(config)
+        if config.backend == "instabox":
+            return {
+                "ok": True,
+                "config": config.to_public_dict(),
+                "observed": observed.to_dict(),
+                "state": observed.state,
+                "job": None,
+            }
         job = job if job is not None else self.current_job()
         if (
             job
@@ -727,6 +872,8 @@ class WorkspaceControlPlane:
         }
 
         def unavailable_reason(action: str) -> str:
+            if config.backend == "instabox":
+                return "当前已切换为云端 InstaBox 沙箱，本地 WSL 维护任务不可用"
             if busy:
                 return "另一个工作区任务正在执行"
             if action == "build":
@@ -820,6 +967,8 @@ class WorkspaceControlPlane:
         *,
         confirmation: str = "",
     ) -> dict[str, Any]:
+        if config.backend == "instabox":
+            raise WorkspaceControlError("当前工作区为云端 InstaBox 模式，请使用 InstaBox 控制按钮或配置页面操作。")
         action = str(action or "").strip().lower()
         if action not in JOB_ACTIONS:
             raise WorkspaceControlError("未知的 Agent 电脑任务")
@@ -885,7 +1034,21 @@ def workspace_control_busy() -> bool:
 
 
 def detect_workspace_presence() -> str:
-    """Return ``present``, ``absent`` or ``unknown`` without starting WSL."""
+    """Return ``present``, ``absent`` or ``unknown`` without starting WSL or waking cloud boxes."""
+
+    try:
+        import app_state
+
+        cfg = getattr(app_state, "config", None)
+        if isinstance(cfg, Mapping) and workspace_backend_type(cfg) == "instabox":
+            ws = cfg.get("workspace")
+            raw_ib = ws.get("instabox") if isinstance(ws, Mapping) else None
+            ib_cfg = InstaBoxConfig.from_mapping(raw_ib)
+            if ib_cfg.machine_id and ib_cfg.resolve_api_key():
+                return "present"
+            return "absent"
+    except Exception:
+        pass
 
     if os.name != "nt":
         return "unknown"

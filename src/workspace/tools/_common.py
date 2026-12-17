@@ -7,6 +7,20 @@ from workspace.errors import WorkspaceError
 from workspace.models import CommandResult, FileReadResult, TextListResult
 
 
+def _current_computer_status() -> dict[str, Any] | None:
+    try:
+        import app_state
+
+        ws = getattr(app_state, "workspace_service", None)
+        getter = getattr(ws, "get_runtime_status_summary", None)
+        if callable(getter):
+            summary = getter()
+            return summary if isinstance(summary, dict) else None
+    except Exception:
+        return None
+    return None
+
+
 def run_on_main_loop(coro: Coroutine[Any, Any, Any], main_loop) -> Any:
     if main_loop is None or not main_loop.is_running():
         if hasattr(coro, "close"):
@@ -17,10 +31,14 @@ def run_on_main_loop(coro: Coroutine[Any, Any, Any], main_loop) -> Any:
     except LoopStoppedError:
         return {"ok": False, "code": "runtime_unavailable", "error": "主事件循环已停止"}
     except WorkspaceError as exc:
-        return {
+        payload: dict[str, Any] = {
             "ok": False,
             "error": {"code": exc.code.value, "message": exc.message},
         }
+        status = _current_computer_status()
+        if status is not None:
+            payload["computer_status"] = status
+        return payload
     except Exception as exc:
         return {"ok": False, "code": "computer_error", "error": str(exc)}
 

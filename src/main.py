@@ -67,7 +67,7 @@ from web.routes_updates import updates_bp
 from web.auth import auth_bp, install_auth
 from llm.session import init_session_globals
 from llm.media.vision_bridge import VisionBridge
-from workspace import WorkspaceService, WslWorkspaceBackend
+from workspace import WorkspaceService, create_workspace_backend
 
 # ── 启动模式标志 ────────────────────────────────────────────
 # AICQ_WEBUI_ONLY=1  : 仅启动 Web UI，跳过 ConsciousnessFlow / QQ Adapter 等核心组件
@@ -114,8 +114,8 @@ except (ValueError, Exception) as _adapter_err:
     app_state.adapter = None
 if not _WEBUI_ONLY:
     app_state.consciousness_flow = ConsciousnessFlow()
-    # computer namespace 保持完全惰性：这里只装配对象，不触碰 WSL。
-    app_state.workspace_service = WorkspaceService(WslWorkspaceBackend())
+    # computer namespace 保持完全惰性：这里只装配对象，不触碰 WSL 或远端沙箱。
+    app_state.workspace_service = WorkspaceService(create_workspace_backend(config))
     try:
         app_state.vision_bridge = VisionBridge(config)
     except (ValueError, Exception):
@@ -216,6 +216,7 @@ if not _WEBUI_ONLY:
         secret_token=app_state.tts_cfg.get("secret_token", ""),
         on_audio_chunk=_buffer_tts_audio,
         max_concurrent_tasks_per_plugin=int(app_state.tts_cfg.get("max_concurrent_tasks_per_plugin", 8)),
+        max_task_timeout=float(app_state.tts_cfg.get("max_task_timeout", 300)),
     ) if _tts_enabled else None
     # ── QQ adapter 自动重启 监管器（可选）──────────────────
     _qq_runtime.supervisor = QQAdapterSupervisor(

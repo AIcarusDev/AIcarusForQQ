@@ -3091,7 +3091,7 @@ topbar_desc %}配置模型、QQ adapter 与角色参数{% endblock %} {% block h
           </div>
 
           <div class="group">
-            <div class="group-title"><h3>能力开关</h3><span class="subtle">只控制 Agent 可见性</span></div>
+            <div class="group-title"><h3>能力开关与运行模式</h3><span class="subtle">支持本地 WSL2 或云端 InstaBox 原生沙箱</span></div>
             <div class="toggle-row">
               <div class="toggle-copy">
                 <strong>启用 computer 命名空间</strong>
@@ -3099,38 +3099,147 @@ topbar_desc %}配置模型、QQ adapter 与角色参数{% endblock %} {% block h
               </div>
               <label class="toggle"><input type="checkbox" id="workspace_enabled" /><span class="slider"></span></label>
             </div>
+            <div class="field" style="margin-top:12px">
+              <label>运行模式</label>
+              <select id="workspace_backend" onchange="toggleWorkspaceBackendFields()">
+                <option value="wsl">本地 WSL2 隔离电脑（默认）</option>
+                <option value="instabox">云端 InstaBox 沙箱（原生 REST API + 自动保活/暂停）</option>
+              </select>
+              <span class="hint" id="workspaceBackendHint">切换模式后点击“保存电脑设置”即刻热切换工作区后端，无需重启核心。</span>
+            </div>
           </div>
 
-          <div class="group">
-            <div class="group-title"><h3>安装位置</h3><span class="subtle">建成后锁定</span></div>
-            <div class="field">
-              <label>电脑安装目录</label>
-              <div class="workspace-path-row">
-                <input id="workspace_install_root" type="text" placeholder="data/computer" />
-                <button class="btn-ghost" id="workspaceChoosePath" type="button" onclick="chooseWorkspaceDirectory()">选择目录</button>
+          <div id="workspaceWslGroups">
+            <div class="group">
+              <div class="group-title"><h3>安装位置</h3><span class="subtle">建成后锁定</span></div>
+              <div class="field">
+                <label>电脑安装目录</label>
+                <div class="workspace-path-row">
+                  <input id="workspace_install_root" type="text" placeholder="data/computer" />
+                  <button class="btn-ghost" id="workspaceChoosePath" type="button" onclick="chooseWorkspaceDirectory()">选择目录</button>
+                </div>
+                <span class="hint" id="workspacePathHint">默认位于项目 data/computer；完整卸载后才能修改已建成电脑的安装位置。</span>
               </div>
-              <span class="hint" id="workspacePathHint">默认位于项目 data/computer；完整卸载后才能修改已建成电脑的安装位置。</span>
+            </div>
+
+            <div class="group">
+              <div class="group-title"><h3>资源</h3><span class="subtle">保存后需显式应用</span></div>
+              <div class="row-3">
+                <div class="field"><label>CPU 核数</label><input id="workspace_cpus" type="number" min="1" max="32" step="1" /></div>
+                <div class="field"><label>运行内存 GiB</label><input id="workspace_memory_gib" type="number" min="2" max="64" step="1" /></div>
+                <div class="field"><label>磁盘上限 GiB</label><input id="workspace_disk_gib" type="number" min="32" max="512" step="1" /></div>
+              </div>
+              <span class="hint">磁盘为稀疏 VHD，建成后只支持扩容。CPU、内存和磁盘扩容会原地应用，不会重建系统，也不会影响 /home/agent。</span>
+              <div class="workspace-actions">
+                <button class="btn-secondary" id="workspaceSaveBtn" type="button" onclick="saveWorkspaceConfig()">保存电脑设置</button>
+                <button class="btn-primary" id="workspaceApplyBtn" type="button" onclick="runWorkspacePrimaryAction()" disabled>读取状态中</button>
+                <span class="hint" id="workspaceActionHint"></span>
+              </div>
+            </div>
+
+            <div class="group">
+              <div class="group-title"><h3>电脑任务日志</h3><span class="subtle" id="workspaceJobStage">暂无任务</span></div>
+              <div class="workspace-log" id="workspaceLog">尚未执行电脑任务。</div>
             </div>
           </div>
 
-          <div class="group">
-            <div class="group-title"><h3>资源</h3><span class="subtle">保存后需显式应用</span></div>
-            <div class="row-3">
-              <div class="field"><label>CPU 核数</label><input id="workspace_cpus" type="number" min="1" max="32" step="1" /></div>
-              <div class="field"><label>运行内存 GiB</label><input id="workspace_memory_gib" type="number" min="2" max="64" step="1" /></div>
-              <div class="field"><label>磁盘上限 GiB</label><input id="workspace_disk_gib" type="number" min="32" max="512" step="1" /></div>
+          <div id="workspaceInstaboxGroups" style="display:none">
+            <div class="group">
+              <div class="group-title"><h3>InstaBox 云端连接</h3><span class="subtle">命令与文件均走原生 REST API</span></div>
+              <div class="row">
+                <div class="field">
+                  <label>API Base URL</label>
+                  <input id="workspace_instabox_api_base_url" type="text" placeholder="https://api.instabox.sh" />
+                  <span class="hint">默认 https://api.instabox.sh，一般无需修改。</span>
+                </div>
+                <div class="field">
+                  <label>远端主目录</label>
+                  <input id="workspace_instabox_remote_home" type="text" placeholder="/data/home" />
+                  <span class="hint">默认 /data/home（持久化盘），初始化时会自动软链/映射到 /home/agent。</span>
+                </div>
+              </div>
+              <div class="field" style="margin-top:10px">
+                <label>InstaBox API Key（保存于 .env 的 INSTABOX_API_KEY）</label>
+                <div class="password-field-control">
+                  <input id="workspace_instabox_api_key" type="password" autocomplete="off" placeholder="ibk_...（留空则保持当前已保存密钥）" />
+                  <button class="password-visibility-btn" type="button" aria-label="显示 InstaBox API Key" aria-pressed="false" onclick="togglePasswordVisibility('workspace_instabox_api_key', this)">显示</button>
+                </div>
+                <span class="hint" id="workspaceInstaboxKeyHint">可在 InstaBox 控制台 API keys 页面生成，不会写入 config_user.yaml。</span>
+                <label class="hint"><input id="workspace_instabox_api_key_clear" type="checkbox" /> 清除当前已保存的 INSTABOX_API_KEY</label>
+              </div>
+              <div class="row" style="margin-top:10px">
+                <div class="field">
+                  <label>沙箱 ID 或名称</label>
+                  <div class="workspace-path-row">
+                    <input id="workspace_instabox_machine_id" type="text" placeholder="m_... 或沙箱名称" />
+                    <button class="btn-ghost" id="workspaceInstaboxFetchBtn" type="button" onclick="loadInstaboxMachines()">拉取沙箱列表</button>
+                  </div>
+                  <span class="hint">可直接输入沙箱 ID / 名称，或点击右侧拉取账号下已有沙箱。</span>
+                </div>
+                <div class="field">
+                  <label>快速选择沙箱</label>
+                  <select id="workspace_instabox_machine_select" onchange="pickInstaboxMachine()">
+                    <option value="">请先点击“拉取沙箱列表”</option>
+                  </select>
+                  <span class="hint" id="workspaceInstaboxListHint">选中后会自动填入左侧沙箱 ID。</span>
+                </div>
+              </div>
             </div>
-            <span class="hint">磁盘为稀疏 VHD，建成后只支持扩容。CPU、内存和磁盘扩容会原地应用，不会重建系统，也不会影响 /home/agent。</span>
-            <div class="workspace-actions">
-              <button class="btn-secondary" id="workspaceSaveBtn" type="button" onclick="saveWorkspaceConfig()">保存电脑设置</button>
-              <button class="btn-primary" id="workspaceApplyBtn" type="button" onclick="runWorkspacePrimaryAction()" disabled>读取状态中</button>
-              <span class="hint" id="workspaceActionHint"></span>
-            </div>
-          </div>
 
-          <div class="group">
-            <div class="group-title"><h3>电脑任务日志</h3><span class="subtle" id="workspaceJobStage">暂无任务</span></div>
-            <div class="workspace-log" id="workspaceLog">尚未执行电脑任务。</div>
+            <div class="group">
+              <div class="group-title"><h3>活跃保活与空闲自动暂停</h3><span class="subtle">避免顶到运行上限触发冷却期</span></div>
+              <div class="row-3">
+                <div class="field">
+                  <label>空闲自动暂停（分钟）</label>
+                  <input id="workspace_instabox_idle_suspend_minutes" type="number" min="0" max="240" step="1" />
+                  <span class="hint">无命令运行且空闲超过该时长自动调用 suspend（0 关闭）。主动暂停保留内存/进程且不触发免费版冷却。</span>
+                </div>
+                <div class="field">
+                  <label>活跃保活间隔（秒）</label>
+                  <input id="workspace_instabox_keepalive_interval_seconds" type="number" min="0" max="1800" step="10" />
+                  <span class="hint">活跃窗口或后台命令执行期间，按间隔发起原生文件访问 + 续期 Activity Lease（0 关闭，范围 30~1800）。</span>
+                </div>
+                <div class="field">
+                  <label>上限前保护（分钟）</label>
+                  <input id="workspace_instabox_max_run_guard_minutes" type="number" min="0" max="60" step="1" />
+                  <span class="hint">距 maxRunMinutes 不足该时间且空闲时提前暂停重置计时，防止触发 5~135 分钟冷却（0 关闭）。</span>
+                </div>
+              </div>
+              <div class="toggle-row" style="margin-top:12px">
+                <div class="toggle-copy">
+                  <strong>启用浏览器 localhost 回环隧道</strong>
+                  <span>开启后，Bot 浏览器访问工作区 127.0.0.1:&lt;port&gt; 时会通过短效 SSH Token 转发到 InstaBox 内部服务。</span>
+                </div>
+                <label class="toggle"><input type="checkbox" id="workspace_instabox_browser_tunnel_enabled" /><span class="slider"></span></label>
+              </div>
+              <div class="workspace-actions" style="margin-top:14px;flex-wrap:wrap">
+                <button class="btn-primary" id="workspaceInstaboxSaveBtn" type="button" onclick="saveWorkspaceConfig()">保存电脑设置</button>
+                <button class="btn-secondary" id="workspaceInstaboxResumeBtn" type="button" onclick="runInstaboxAction('resume')">唤醒沙箱</button>
+                <button class="btn-ghost" id="workspaceInstaboxSuspendBtn" type="button" onclick="runInstaboxAction('suspend')">暂停沙箱</button>
+                <button class="btn-ghost" id="workspaceInstaboxSyncBtn" type="button" onclick="runInstaboxAction('sync_helper')">同步助手脚本</button>
+                <span class="hint" id="workspaceInstaboxActionHint"></span>
+              </div>
+            </div>
+
+            <div class="group">
+              <div class="group-title"><h3>迁移本地 WSL 工作区文件</h3><span class="subtle">打包原 /home/agent 并经原生文件接口上传解压</span></div>
+              <div class="row">
+                <div class="field">
+                  <label>沙箱内目标子文件夹</label>
+                  <input id="workspace_instabox_migrate_subdir" type="text" value="wsl_workspace" placeholder="wsl_workspace（留空则直接解压到主目录）" />
+                  <span class="hint">会解压到 <code>&lt;remote_home&gt;/&lt;目标文件夹&gt;</code>（对应 Bot 视角 <code>/home/agent/&lt;目标文件夹&gt;</code>）。</span>
+                </div>
+                <div class="field">
+                  <label>迁移选项</label>
+                  <label class="hint"><input id="workspace_instabox_migrate_exclude_caches" type="checkbox" checked /> 跳过本地缓存与虚拟环境（.cache / venv / ppt_env / tmp）</label>
+                  <label class="hint"><input id="workspace_instabox_migrate_copy_qq" type="checkbox" checked /> 同时把 qq/ 同步到主目录 /home/agent/qq（保持 QQ 文件记录可用）</label>
+                </div>
+              </div>
+              <div class="workspace-actions" style="margin-top:12px;flex-wrap:wrap">
+                <button class="btn-secondary" id="workspaceInstaboxMigrateBtn" type="button" onclick="runInstaboxMigration()">开始迁移本地 WSL 文件</button>
+                <span class="hint" id="workspaceInstaboxMigrateHint">不会修改或删除本地 WSL 文件。</span>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -5143,8 +5252,17 @@ topbar_desc %}配置模型、QQ adapter 与角色参数{% endblock %} {% block h
   };
   const workspaceStateLabels = {
     not_built: "尚未构建",
+    not_configured: "尚未配置",
     building: "正在构建",
     ready: "可以使用",
+    suspended: "已暂停（用时自动唤醒）",
+    stopped: "已停止（用时自动启动）",
+    starting: "正在启动",
+    resuming: "正在唤醒",
+    suspending: "正在暂停",
+    stopping: "正在停止",
+    creating: "正在创建",
+    cooldown: "冷却期中",
     needs_apply: "设置待应用",
     needs_upgrade: "系统待更新",
     applying: "正在原地应用设置",
@@ -5154,7 +5272,7 @@ topbar_desc %}配置模型、QQ adapter 与角色参数{% endblock %} {% block h
     clearing: "正在清空",
     uninstalling: "正在卸载",
     waiting_reboot: "等待 Windows 重启",
-    failed: "任务失败",
+    failed: "连接/任务失败",
   };
   const workspacePendingLabels = {
     cpus: "CPU",
@@ -5166,20 +5284,47 @@ topbar_desc %}配置模型、QQ adapter 与角色参数{% endblock %} {% block h
     browser_tunnel: "浏览器 localhost 隧道",
   };
 
+  function toggleWorkspaceBackendFields() {
+    const backend = value("workspace_backend") || "wsl";
+    const isInstabox = backend === "instabox";
+    const wslEl = $("workspaceWslGroups");
+    const ibEl = $("workspaceInstaboxGroups");
+    if (wslEl) wslEl.style.display = isInstabox ? "none" : "";
+    if (ibEl) ibEl.style.display = isInstabox ? "" : "none";
+  }
+
   function workspaceConfigPayload() {
-    return {
+    const backend = value("workspace_backend") || "wsl";
+    const payload = {
       enabled: checked("workspace_enabled"),
+      backend,
       install_root: value("workspace_install_root"),
       resources: {
         cpus: intValue("workspace_cpus", 4),
         memory_gib: intValue("workspace_memory_gib", 8),
         disk_gib: intValue("workspace_disk_gib", 64),
       },
+      instabox: {
+        api_base_url: value("workspace_instabox_api_base_url") || "https://api.instabox.sh",
+        machine_id: value("workspace_instabox_machine_id"),
+        remote_home: value("workspace_instabox_remote_home") || "/data/home",
+        idle_suspend_minutes: intValue("workspace_instabox_idle_suspend_minutes", 15),
+        keepalive_interval_seconds: intValue("workspace_instabox_keepalive_interval_seconds", 240),
+        max_run_guard_minutes: intValue("workspace_instabox_max_run_guard_minutes", 10),
+        browser_tunnel_enabled: checked("workspace_instabox_browser_tunnel_enabled"),
+      },
+      instabox_api_key_clear: checked("workspace_instabox_api_key_clear"),
     };
+    const rawKey = value("workspace_instabox_api_key").trim();
+    if (rawKey) {
+      payload.instabox_api_key = rawKey;
+    }
+    return payload;
   }
 
   function hydrateWorkspaceConfig(config, observed) {
     setChecked("workspace_enabled", config.enabled);
+    setValue("workspace_backend", config.backend || "wsl");
     setValue("workspace_install_root", config.install_root);
     setValue("workspace_cpus", config.resources?.cpus ?? 4);
     setValue("workspace_memory_gib", config.resources?.memory_gib ?? 8);
@@ -5196,15 +5341,71 @@ topbar_desc %}配置模型、QQ adapter 与角色参数{% endblock %} {% block h
       : locked
       ? "Agent 电脑已经存在，安装路径已锁定；完整卸载后可以修改。"
       : "默认位于项目 data/computer；也可选择本机固定磁盘目录。";
+
+    const ib = config.instabox || {};
+    setValue("workspace_instabox_api_base_url", ib.api_base_url || "https://api.instabox.sh");
+    setValue("workspace_instabox_machine_id", ib.machine_id || "");
+    setValue("workspace_instabox_remote_home", ib.remote_home || "/data/home");
+    setValue("workspace_instabox_idle_suspend_minutes", ib.idle_suspend_minutes ?? 15);
+    setValue("workspace_instabox_keepalive_interval_seconds", ib.keepalive_interval_seconds ?? 240);
+    setValue("workspace_instabox_max_run_guard_minutes", ib.max_run_guard_minutes ?? 10);
+    setChecked("workspace_instabox_browser_tunnel_enabled", ib.browser_tunnel_enabled !== false);
+    setValue("workspace_instabox_api_key", "");
+    setChecked("workspace_instabox_api_key_clear", false);
+    const keyHint = $("workspaceInstaboxKeyHint");
+    if (keyHint) {
+      keyHint.textContent = ib.api_key_configured
+        ? `已配置 ${ib.api_key_env || "INSTABOX_API_KEY"} (${ib.api_key_masked || "已保存"})；留空保存将保留现有密钥。`
+        : `尚未配置 ${ib.api_key_env || "INSTABOX_API_KEY"}；可在 InstaBox 控制台 API keys 页面生成后填入。`;
+    }
+    toggleWorkspaceBackendFields();
     workspaceUi.hydrated = true;
   }
 
   function renderWorkspaceStatus(payload, { hydrate = false } = {}) {
     workspaceUi.payload = payload;
+    const config = payload.config || {};
     const observed = payload.observed || {};
+    const backend = config.backend || observed.backend || "wsl";
     const stateName = payload.state || observed.state || "not_built";
     $("workspaceStatusPill").textContent = workspaceStateLabels[stateName] || stateName;
     $("workspaceStateText").textContent = workspaceStateLabels[stateName] || stateName;
+
+    if (backend === "instabox") {
+      const ibObs = observed.instabox || {};
+      const boxLabel = ibObs.machine_name
+        ? `${ibObs.machine_name} (${ibObs.machine_id || ""})`
+        : (ibObs.machine_id || "未绑定沙箱");
+      $("workspaceVersionText").textContent = ibObs.template
+        ? `${boxLabel} · ${ibObs.template}`
+        : boxLabel;
+      const runtimeBits = [];
+      if (ibObs.machine_state) runtimeBits.push(workspaceStateLabels[ibObs.machine_state] || ibObs.machine_state);
+      if (ibObs.elapsed_run_minutes != null && ibObs.max_run_minutes > 0) {
+        runtimeBits.push(`已连续运行 ${ibObs.elapsed_run_minutes}m / 上限 ${ibObs.max_run_minutes}m`);
+      } else if (ibObs.max_run_minutes === -1) {
+        runtimeBits.push("无连续运行上限");
+      }
+      if (ibObs.free) runtimeBits.push("Free 套餐");
+      $("workspaceRuntimeText").textContent = runtimeBits.length
+        ? runtimeBits.join(" · ")
+        : (observed.error || "未连接");
+      if (hydrate || !workspaceUi.hydrated) hydrateWorkspaceConfig(config, observed);
+      const hintEl = $("workspaceInstaboxActionHint");
+      if (hintEl) {
+        if (observed.error) {
+          hintEl.textContent = observed.error;
+        } else if (ibObs.remaining_run_minutes != null) {
+          hintEl.textContent = `距本次上限还剩约 ${ibObs.remaining_run_minutes} 分钟 · 主目录 ${ibObs.remote_home || "/data/home"}`;
+        } else {
+          hintEl.textContent = ibObs.configured
+            ? `主目录 ${ibObs.remote_home || "/data/home"} · Bot 使用时会自动唤醒并保活`
+            : "请先填写 API Key 与沙箱 ID 并保存";
+        }
+      }
+      return;
+    }
+
     $("workspaceVersionText").textContent = observed.partial_install
       ? "首次构建未完成"
       : observed.protocol_version
@@ -5216,7 +5417,7 @@ topbar_desc %}配置模型、QQ adapter 与角色参数{% endblock %} {% block h
         ? "容器已停止"
         : observed.partial_install ? "可安全恢复的安装半成品"
         : observed.distro_exists ? "appliance 不完整" : "未安装";
-    if (hydrate || !workspaceUi.hydrated) hydrateWorkspaceConfig(payload.config || {}, observed);
+    if (hydrate || !workspaceUi.hydrated) hydrateWorkspaceConfig(config, observed);
 
     const activeJob = payload.job && !["ready", "failed", "waiting_reboot"].includes(payload.job.status);
     const primary = $("workspaceApplyBtn");
@@ -5241,6 +5442,138 @@ topbar_desc %}配置模型、QQ adapter 与角色参数{% endblock %} {% block h
     // failed job's log in this panel.
     if (payload.job && (activeJob || workspaceUi.jobId !== payload.job.job_id)) {
       beginWorkspaceJobPolling(payload.job.job_id, false);
+    }
+  }
+
+  async function loadInstaboxMachines() {
+    const btn = $("workspaceInstaboxFetchBtn");
+    const select = $("workspace_instabox_machine_select");
+    const hint = $("workspaceInstaboxListHint");
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "拉取中...";
+    }
+    try {
+      const body = {
+        api_base_url: value("workspace_instabox_api_base_url") || "https://api.instabox.sh",
+      };
+      const inlineKey = value("workspace_instabox_api_key").trim();
+      if (inlineKey) body.api_key = inlineKey;
+      const response = await fetch("/api/computer/instabox/machines", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || "拉取失败");
+      const machines = Array.isArray(data.machines) ? data.machines : [];
+      if (select) {
+        select.innerHTML = "";
+        const placeholder = document.createElement("option");
+        placeholder.value = "";
+        placeholder.textContent = machines.length ? `共 ${machines.length} 台沙箱，请选择...` : "账号下暂无沙箱";
+        select.appendChild(placeholder);
+        const currentId = value("workspace_instabox_machine_id").trim();
+        for (const m of machines) {
+          const opt = document.createElement("option");
+          opt.value = m.id || m.name || "";
+          const stateText = workspaceStateLabels[m.state] || m.state || "unknown";
+          const specText = m.vcpus ? ` · ${m.vcpus}C/${Math.round((m.mem_mib || 0) / 1024)}G` : "";
+          opt.textContent = `${m.name || m.id} (${m.id}) [${stateText}${specText}]`;
+          if (currentId && (currentId === m.id || currentId === m.name)) {
+            opt.selected = true;
+          }
+          select.appendChild(opt);
+        }
+      }
+      if (hint) {
+        hint.textContent = machines.length
+          ? `已拉取 ${machines.length} 台沙箱；选择后请点击“保存电脑设置”。`
+          : "当前 API Key 下没有可用沙箱，请先在 InstaBox 控制台创建一台。";
+      }
+      showToast(`已拉取 ${machines.length} 台 InstaBox 沙箱`, "success");
+    } catch (error) {
+      showToast("拉取 InstaBox 沙箱列表失败: " + error.message, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "拉取沙箱列表";
+      }
+    }
+  }
+
+  function pickInstaboxMachine() {
+    const selected = value("workspace_instabox_machine_select").trim();
+    if (selected) {
+      setValue("workspace_instabox_machine_id", selected);
+    }
+  }
+
+  async function runInstaboxAction(action) {
+    const labels = {
+      resume: "唤醒沙箱",
+      suspend: "暂停沙箱",
+      sync_helper: "同步助手脚本",
+    };
+    const saved = await saveWorkspaceConfig({ silent: true });
+    if (!saved) return;
+    const buttons = [
+      $("workspaceInstaboxResumeBtn"),
+      $("workspaceInstaboxSuspendBtn"),
+      $("workspaceInstaboxSyncBtn"),
+    ].filter(Boolean);
+    for (const b of buttons) b.disabled = true;
+    try {
+      const response = await fetch("/api/computer/instabox/action", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || "操作失败");
+      renderWorkspaceStatus(data, { hydrate: false });
+      showToast(`InstaBox ${labels[action] || action}完成`, "success");
+    } catch (error) {
+      showToast(`InstaBox ${labels[action] || action}失败: ` + error.message, "error");
+    } finally {
+      for (const b of buttons) b.disabled = false;
+    }
+  }
+
+  async function runInstaboxMigration() {
+    const btn = $("workspaceInstaboxMigrateBtn");
+    const hint = $("workspaceInstaboxMigrateHint");
+    const saved = await saveWorkspaceConfig({ silent: true });
+    if (!saved) return;
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = "迁移中（打包并上传）...";
+    }
+    if (hint) hint.textContent = "正在打包本地 WSL 工作区并上传到 InstaBox，大文件可能需要 1~3 分钟，请勿关闭页面...";
+    try {
+      const response = await fetch("/api/computer/instabox/migrate", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          target_subdir: value("workspace_instabox_migrate_subdir"),
+          exclude_caches: checked("workspace_instabox_migrate_exclude_caches"),
+          copy_qq_to_home: checked("workspace_instabox_migrate_copy_qq"),
+        }),
+      });
+      const data = await response.json();
+      if (!response.ok || !data.ok) throw new Error(data.error || "迁移失败");
+      const mb = ((data.extracted_size_bytes || 0) / (1024 * 1024)).toFixed(1);
+      const summary = `迁移完成：已导入 ${data.extracted_entries || 0} 个文件（约 ${mb} MiB）到 ${data.logical_path || data.target_path}${data.qq_copied_to_home ? "，并已同步 qq/" : ""}。`;
+      if (hint) hint.textContent = summary;
+      showToast(summary, "success");
+    } catch (error) {
+      if (hint) hint.textContent = "迁移失败: " + error.message;
+      showToast("迁移本地 WSL 文件失败: " + error.message, "error");
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = "开始迁移本地 WSL 文件";
+      }
     }
   }
 
@@ -5350,26 +5683,38 @@ topbar_desc %}配置模型、QQ adapter 与角色参数{% endblock %} {% block h
   }
 
   async function saveWorkspaceConfig({ silent = false } = {}) {
-    const button = $("workspaceSaveBtn");
-    button.disabled = true;
-    button.textContent = "保存中...";
+    const buttons = [$("workspaceSaveBtn"), $("workspaceInstaboxSaveBtn")].filter(Boolean);
+    for (const button of buttons) {
+      button.disabled = true;
+      button.textContent = "保存中...";
+    }
     try {
+      const payload = workspaceConfigPayload();
       const response = await fetch("/api/computer/config", {
         method: "PUT",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(workspaceConfigPayload()),
+        body: JSON.stringify(payload),
       });
       const data = await response.json();
       if (!response.ok || !data.ok) throw new Error(data.error || "保存失败");
       renderWorkspaceStatus(data, { hydrate: true });
-      if (!silent) showToast("Agent 电脑设置已保存；资源修改尚未自动应用", "success");
+      if (!silent) {
+        showToast(
+          payload.backend === "instabox"
+            ? "InstaBox 云端电脑设置已保存并生效"
+            : "Agent 电脑设置已保存；资源修改尚未自动应用",
+          "success",
+        );
+      }
       return data;
     } catch (error) {
       showToast("保存 Agent 电脑设置失败: " + error.message, "error");
       return null;
     } finally {
-      button.disabled = false;
-      button.textContent = "保存电脑设置";
+      for (const button of buttons) {
+        button.disabled = false;
+        button.textContent = "保存电脑设置";
+      }
     }
   }
 

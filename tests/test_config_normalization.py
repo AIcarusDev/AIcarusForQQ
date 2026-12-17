@@ -319,6 +319,130 @@ def test_opencode_client_emits_each_models_supported_thinking_protocol():
         assert request_kwargs == expected
 
 
+def test_openkodo_resolves_thinking_control_per_model():
+    providers = sanitize_model_providers(
+        {
+            "openkodo": {
+                "base_url": "https://api.openkodo.dev/v1",
+                "thinking_control": "enable_thinking",
+                "supports_enable_thinking": True,
+            },
+        }
+    )
+
+    provider = providers["openkodo"]
+    assert provider["thinking_control"] == "none"
+    assert provider["supports_enable_thinking"] is False
+    assert resolve_model_thinking_control(provider, "claude-haiku-5-5") == "reasoning_effort_none"
+    assert resolve_model_thinking_control(provider, "claude-sonnet-5-5") == "reasoning_effort_none"
+    assert resolve_model_thinking_control(provider, "claude-opus-5-5") == "reasoning_effort"
+    assert resolve_model_thinking_control(provider, "claude-fable-5-2") == "reasoning_effort"
+    assert resolve_model_thinking_control(provider, "deepseek-v4.1-flash-1017") == "thinking"
+    assert resolve_model_thinking_control(provider, "glm-5.3") == "thinking"
+    assert resolve_model_thinking_control(provider, "glm-5.3-flashx") == "none"
+    assert resolve_model_thinking_control(provider, "gpt-6.1-sol") == "none"
+
+
+def test_openkodo_client_emits_each_models_supported_thinking_protocol():
+    provider = sanitize_model_providers(
+        {"openkodo": {"base_url": "https://api.openkodo.dev/v1"}}
+    )["openkodo"]
+    client = object.__new__(OpenAICompatClient)
+    client._is_openkodo = True
+    client._thinking_control = provider["thinking_control"]
+    client._model_thinking_controls = provider["model_thinking_controls"]
+
+    expected_by_model = {
+        "claude-haiku-5-5": {"reasoning_effort": "none"},
+        "claude-sonnet-5-5": {"reasoning_effort": "none"},
+        "claude-opus-5-5": {},
+        "claude-fable-5-2": {},
+        "deepseek-v4.1-flash-1017": {"extra_body": {"thinking": {"type": "disabled"}}},
+        "glm-5.3": {"extra_body": {"thinking": {"type": "disabled"}}},
+        "glm-5.3-flashx": {},
+        "gpt-6.1-sol": {},
+    }
+    for model, expected in expected_by_model.items():
+        client.model = model
+        generation = client.normalize_generation({"enable_thinking": False, "temperature": 0.7})
+        if model.startswith("claude-"):
+            assert generation["temperature"] == 1.0
+        else:
+            assert generation["temperature"] == 0.7
+        request_kwargs = {}
+        add_extra_generation_kwargs(request_kwargs, generation)
+        if extra_body := generation.get("extra_body"):
+            request_kwargs["extra_body"] = extra_body
+        assert request_kwargs == expected
+
+
+def test_openkodo_claude_cache_control_marks_stable_prefix_and_history():
+    from llm.core.transport import apply_openkodo_claude_cache_control
+
+    original = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "front instructions"},
+        {"role": "assistant", "content": "turn 1"},
+        {"role": "user", "content": "turn 1 tool result"},
+        {"role": "user", "content": [{"type": "text", "text": "current world"}]},
+    ]
+    annotated = apply_openkodo_claude_cache_control(original)
+
+    # Original list & messages must not be mutated
+    assert original[1]["content"] == "front instructions"
+    assert original[3]["content"] == "turn 1 tool result"
+
+    # Breakpoint 1 on stable front_section (index 1)
+    assert annotated[0] == {"role": "system", "content": "sys"}
+    assert annotated[1]["content"] == [
+        {
+            "type": "text",
+            "text": "front instructions",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+    # Breakpoint 2 on last history message before tail_section (index 3)
+    assert annotated[2] == {"role": "assistant", "content": "turn 1"}
+    assert annotated[3]["content"] == [
+        {
+            "type": "text",
+            "text": "turn 1 tool result",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+    # Dynamic tail stays uncached
+    assert annotated[4] == original[4]
+
+    # Two-message simple_text call marks index 0 (system)
+    simple = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "question"},
+    ]
+    annotated_simple = apply_openkodo_claude_cache_control(simple)
+    assert annotated_simple[0]["content"] == [
+        {"type": "text", "text": "sys", "cache_control": {"type": "ephemeral"}}
+    ]
+    assert annotated_simple[1] == simple[1]
+
+    # Assistant messages are never given cache_control (OpenKodo ignores caching when assistant is marked)
+    with_trailing_assistant = [
+        {"role": "system", "content": "sys"},
+        {"role": "user", "content": "front instructions"},
+        {"role": "assistant", "content": "turn 1"},
+        {"role": "user", "content": "current world"},
+    ]
+    annotated_trailing = apply_openkodo_claude_cache_control(with_trailing_assistant)
+    assert annotated_trailing[1]["content"] == [
+        {
+            "type": "text",
+            "text": "front instructions",
+            "cache_control": {"type": "ephemeral"},
+        }
+    ]
+    assert annotated_trailing[2] == {"role": "assistant", "content": "turn 1"}
+    assert annotated_trailing[3] == {"role": "user", "content": "current world"}
+
+
 def test_memory_processing_adapter_uses_explicit_model_binding():
     from llm.core.provider import build_memory_processing_adapter_cfg
 

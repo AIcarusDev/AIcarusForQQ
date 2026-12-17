@@ -38,7 +38,7 @@ TOOL_CONTRACT = ToolContract(
 REQUIRES_CONTEXT: list[str] = ["session"]
 
 
-def _error(exc: ImageImportError) -> dict[str, Any]:
+def _error(exc: ImageImportError, *, workspace_service: Any = None) -> dict[str, Any]:
     error: dict[str, Any] = {
         "code": exc.code,
         "message": exc.message,
@@ -46,7 +46,17 @@ def _error(exc: ImageImportError) -> dict[str, Any]:
     }
     if exc.details:
         error["details"] = exc.details
-    return {"ok": False, "error": error}
+    payload: dict[str, Any] = {"ok": False, "error": error}
+    if exc.code == "broker_unavailable" and workspace_service is not None:
+        getter = getattr(workspace_service, "get_runtime_status_summary", None)
+        if callable(getter):
+            try:
+                summary = getter()
+            except Exception:
+                summary = None
+            if isinstance(summary, dict) and summary:
+                payload["computer_status"] = summary
+    return payload
 
 
 def make_handler(session: Any):
@@ -65,7 +75,7 @@ def make_handler(session: Any):
             )
         except ImageImportError as exc:
             logger.info("[tools] save_image: 保存失败 code=%s path=%s", exc.code, path)
-            return _error(exc)
+            return _error(exc, workspace_service=workspace_service)
         except Exception:
             logger.exception("[tools] save_image: 保存异常 path=%s", path)
             return _error(

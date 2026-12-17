@@ -26,9 +26,10 @@ import os
 import socket
 import socketserver
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass
-from typing import BinaryIO, Callable, Iterable, Sequence
+from typing import Any, BinaryIO, Callable, Iterable, Sequence
 from urllib.parse import SplitResult, urlsplit, urlunsplit
 
 
@@ -39,7 +40,10 @@ CONNECT_TIMEOUT_SECONDS = 15.0
 WORKSPACE_HANDSHAKE = b"AICQ-WORKSPACE-TUNNEL/1\n"
 _LOOPBACK_NAMES = {"localhost", "localhost.localdomain", "ip6-localhost", "loopback"}
 _SYNTHETIC_PROXY_IPV4 = ipaddress.ip_network("198.18.0.0/15")
-_SYNTHETIC_PROXY_IPV6 = ipaddress.ip_network("fdfe:dcba:9876::/64")
+_SYNTHETIC_PROXY_IPV6_NETWORKS = (
+    ipaddress.ip_network("fdfe:dcba:9876::/64"),
+    ipaddress.ip_network("2001:2::/48"),
+)
 
 
 class BrowserNetworkError(RuntimeError):
@@ -185,7 +189,7 @@ def resolve_public_addresses(
                 )
                 or (
                     isinstance(literal, ipaddress.IPv6Address)
-                    and literal in _SYNTHETIC_PROXY_IPV6
+                    and any(literal in net for net in _SYNTHETIC_PROXY_IPV6_NETWORKS)
                 )
             )
         )
@@ -498,6 +502,217 @@ class _ProxyHandler(socketserver.BaseRequestHandler):
             gateway._connections.release()
 
 
+class InstaBoxProcessTunnel:
+    """One binary TCP stream opened inside the remote InstaBox sandbox over SSH stdio."""
+
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        *,
+        enabled: Callable[[], bool],
+        credentials: Any | None = None,
+        ssh_executable: str = "ssh.exe",
+    ) -> None:
+        if not enabled():
+            raise BrowserNetworkError("Agent workspace is disabled; its localhost is unavailable")
+        target = classify_target(host, port)
+        if not target.workspace_loopback:
+            raise BrowserNetworkError("workspace tunnel accepts loopback destinations only")
+
+        creds = credentials if credentials is not None else _resolve_instabox_tunnel_credentials()
+        self._known_hosts_path: str | None = None
+        ssh_args = [
+            ssh_executable,
+            "-T",
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "LogLevel=ERROR",
+            "-o",
+            "ConnectTimeout=15",
+            "-o",
+            "ServerAliveInterval=30",
+        ]
+        if getattr(creds, "host_ca_public_key", ""):
+            principals = getattr(creds, "host_ca_principals", ()) or (creds.host,)
+            principal_list = ",".join(str(p) for p in principals if str(p).strip()) or creds.host
+            fd, kh_path = tempfile.mkstemp(prefix="aicq-instabox-kh-")
+            self._known_hosts_path = kh_path
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
+                handle.write(f"@cert-authority {principal_list} {creds.host_ca_public_key}\n")
+            ssh_args.extend([
+                "-o",
+                f"UserKnownHostsFile={kh_path}",
+                "-o",
+                "StrictHostKeyChecking=yes",
+            ])
+        else:
+            null_known_hosts = "NUL" if os.name == "nt" else "/dev/null"
+            ssh_args.extend([
+                "-o",
+                f"UserKnownHostsFile={null_known_hosts}",
+                "-o",
+                "StrictHostKeyChecking=accept-new",
+            ])
+
+        argv = [
+            *ssh_args,
+            "-p",
+            str(creds.port),
+            f"{creds.token}@{creds.host}",
+            "python3",
+            str(creds.helper_path),
+            "browser_connect",
+            target.host,
+            str(target.port),
+        ]
+        try:
+            self.process = subprocess.Popen(
+                argv,
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                bufsize=0,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+        except (FileNotFoundError, OSError) as exc:
+            self._cleanup_known_hosts()
+            raise BrowserNetworkError("InstaBox SSH tunnel could not start") from exc
+        assert self.process.stdin is not None
+        assert self.process.stdout is not None
+        assert self.process.stderr is not None
+        self.stdin: BinaryIO = self.process.stdin
+        self.stdout: BinaryIO = self.process.stdout
+        self.stderr: BinaryIO = self.process.stderr
+        timer = threading.Timer(max(CONNECT_TIMEOUT_SECONDS, 25.0), self._kill)
+        timer.daemon = True
+        timer.start()
+        try:
+            handshake = _read_exact_fd(self.stdout.fileno(), len(WORKSPACE_HANDSHAKE))
+        finally:
+            timer.cancel()
+        if handshake != WORKSPACE_HANDSHAKE:
+            self._kill()
+            diagnostic = self.stderr.read(4096).decode("utf-8", errors="replace").strip()
+            self._cleanup_known_hosts()
+            raise BrowserNetworkError(diagnostic or "InstaBox localhost connection failed")
+        self._stderr_thread = threading.Thread(
+            target=self._drain_stderr,
+            name="aicq-instabox-tunnel-stderr",
+            daemon=True,
+        )
+        self._stderr_thread.start()
+
+    def _cleanup_known_hosts(self) -> None:
+        path = getattr(self, "_known_hosts_path", None)
+        if path:
+            self._known_hosts_path = None
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    def _drain_stderr(self) -> None:
+        try:
+            while os.read(self.stderr.fileno(), 4096):
+                pass
+        except (OSError, ValueError):
+            pass
+
+    def _kill(self) -> None:
+        if getattr(self, "process", None) is not None and self.process.poll() is None:
+            try:
+                self.process.kill()
+            except OSError:
+                pass
+
+    def close(self) -> None:
+        for stream in (getattr(self, "stdin", None), getattr(self, "stdout", None), getattr(self, "stderr", None)):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+        self._kill()
+        if getattr(self, "process", None) is not None:
+            try:
+                self.process.wait(timeout=2.0)
+            except subprocess.SubprocessError:
+                pass
+        self._cleanup_known_hosts()
+
+    def pump(self, client: socket.socket, *, initial: bytes = b"") -> None:
+        if initial:
+            _write_all_fd(self.stdin.fileno(), initial)
+
+        def client_to_workspace() -> None:
+            try:
+                while True:
+                    chunk = client.recv(65536)
+                    if not chunk:
+                        break
+                    _write_all_fd(self.stdin.fileno(), chunk)
+            except (BrokenPipeError, ConnectionError, OSError):
+                pass
+            finally:
+                try:
+                    self.stdin.close()
+                except OSError:
+                    pass
+
+        worker = threading.Thread(target=client_to_workspace, name="aicq-instabox-tunnel-in", daemon=True)
+        worker.start()
+        try:
+            while True:
+                chunk = os.read(self.stdout.fileno(), 65536)
+                if not chunk:
+                    break
+                client.sendall(chunk)
+        except (BrokenPipeError, ConnectionError, OSError):
+            pass
+        finally:
+            try:
+                client.shutdown(socket.SHUT_WR)
+            except OSError:
+                pass
+            worker.join(timeout=1.0)
+
+
+def _resolve_instabox_tunnel_credentials() -> Any:
+    import asyncio
+    import app_state
+    from tools._async_bridge import run_coroutine_sync
+    from workspace.config import InstaBoxConfig
+    from workspace.instabox_backend import InstaBoxWorkspaceBackend
+
+    ws_service = getattr(app_state, "workspace_service", None)
+    backend = getattr(ws_service, "backend", None) if ws_service is not None else None
+    main_loop = getattr(app_state, "main_loop", None)
+    if isinstance(backend, InstaBoxWorkspaceBackend) and main_loop is not None and main_loop.is_running():
+        try:
+            return run_coroutine_sync(backend.get_browser_tunnel_credentials(), main_loop, timeout=45.0)
+        except Exception as exc:
+            raise BrowserNetworkError(f"无法获取 InstaBox 浏览器隧道凭证: {exc}") from exc
+
+    cfg = getattr(app_state, "config", None) or {}
+    ws_block = cfg.get("workspace") if isinstance(cfg, dict) else {}
+    raw_ib = ws_block.get("instabox") if isinstance(ws_block, dict) else None
+    ib_cfg = InstaBoxConfig.from_mapping(raw_ib)
+
+    async def _fetch_once():
+        temp_backend = InstaBoxWorkspaceBackend(ib_cfg)
+        try:
+            return await temp_backend.get_browser_tunnel_credentials()
+        finally:
+            await temp_backend.close()
+
+    try:
+        return asyncio.run(_fetch_once())
+    except Exception as exc:
+        raise BrowserNetworkError(f"无法获取 InstaBox 浏览器隧道凭证: {exc}") from exc
+
+
 class BrowserGateway:
     """A lazy native proxy; starting it never inspects or starts WSL."""
 
@@ -590,7 +805,18 @@ class BrowserGateway:
         connection.settimeout(None)
         return connection, selected
 
-    def _workspace_tunnel(self, target: ProxyTarget) -> WorkspaceProcessTunnel:
+    # Workspace tunnel dispatch (WSL / InstaBox)
+    def _workspace_tunnel(self, target: ProxyTarget) -> WorkspaceProcessTunnel | InstaBoxProcessTunnel:
+        try:
+            import app_state
+            from workspace.config import workspace_backend_type
+
+            if workspace_backend_type(getattr(app_state, "config", {}) or {}) == "instabox":
+                return InstaBoxProcessTunnel(target.host, target.port, enabled=self._workspace_enabled)
+        except BrowserNetworkError:
+            raise
+        except Exception:
+            pass
         return WorkspaceProcessTunnel(target.host, target.port, enabled=self._workspace_enabled)
 
     def _handle_client(self, client: socket.socket) -> None:
@@ -754,6 +980,7 @@ def chromium_gateway_args(proxy_url: str) -> list[str]:
 __all__ = [
     "BrowserGateway",
     "BrowserNetworkError",
+    "InstaBoxProcessTunnel",
     "ProxyTarget",
     "ResolvedAddress",
     "WorkspaceProcessTunnel",

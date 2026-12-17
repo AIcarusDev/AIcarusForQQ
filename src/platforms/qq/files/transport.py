@@ -24,6 +24,7 @@ _REDIRECT_STATUSES = {301, 302, 303, 307, 308}
 _FAKE_IP_NETWORKS = (
     ipaddress.ip_network("198.18.0.0/15"),
     ipaddress.ip_network("fdfe:dcba:9876::/64"),
+    ipaddress.ip_network("2001:2::/48"),
 )
 _QQ_FTN_HOST_SUFFIX = ".ftn.qq.com"
 _QQ_FTN_DOWNLOAD_PATH_PREFIX = "/ftn_handler/"

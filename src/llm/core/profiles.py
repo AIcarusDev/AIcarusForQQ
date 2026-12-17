@@ -26,6 +26,18 @@ _OPENCODE_GO_MODEL_THINKING_CONTROLS = {
     "glm-5.2": "reasoning_effort_none",
 }
 
+# OpenKodo aggregates heterogeneous upstreams behind https://api.openkodo.dev/v1.
+# Claude rejects ``thinking.type`` and ``enable_thinking`` with 400; opus/fable
+# also reject ``reasoning_effort="none"``. Keep forced-thinking / unknown models
+# on the provider fallback (``none``).
+_OPENKODO_MODEL_THINKING_CONTROLS = {
+    "claude-sonnet-*": "reasoning_effort_none",
+    "claude-haiku-*": "reasoning_effort_none",
+    "claude-*": "reasoning_effort",
+    "deepseek-*": "thinking",
+    "glm-5.3": "thinking",
+}
+
 
 def _clean_text(value) -> str:
     return value.strip() if isinstance(value, str) else ""
@@ -70,6 +82,15 @@ def _looks_like_opencode_console_go_provider(provider: dict) -> bool:
         (parsed.hostname or "").lower() == "opencode.ai"
         and (path == "/zen/go" or path.startswith("/zen/go/"))
     )
+
+
+def _looks_like_openkodo_provider(provider: dict) -> bool:
+    """Return whether this is OpenKodo's OpenAI-compatible gateway."""
+    base_url = _clean_text(provider.get("base_url")).lower()
+    if not base_url:
+        return False
+    parsed = urlparse(base_url if "://" in base_url else f"//{base_url}")
+    return (parsed.hostname or "").lower() == "api.openkodo.dev"
 
 
 def _normalize_thinking_control(value) -> str | None:
@@ -153,6 +174,7 @@ def _normalize_provider_entry(name: str, raw: dict) -> dict:
     looks_like_gemini = _looks_like_gemini_provider(name, merged)
     looks_like_deepseek = _looks_like_deepseek_provider(merged)
     looks_like_opencode_console_go = _looks_like_opencode_console_go_provider(merged)
+    looks_like_openkodo = _looks_like_openkodo_provider(merged)
     if looks_like_gemini:
         thinking_control = "reasoning_effort"
     elif (
@@ -162,9 +184,10 @@ def _normalize_provider_entry(name: str, raw: dict) -> dict:
         # DeepSeek V4 uses ``thinking.type``. Override the legacy
         # ``enable_thinking`` value that older settings saves may contain.
         thinking_control = "thinking"
-    elif looks_like_opencode_console_go:
-        # Console Go rejects this non-standard field for its routed models.
-        # Enforce the endpoint capability even if an older UI save says otherwise.
+    elif looks_like_opencode_console_go or looks_like_openkodo:
+        # Strict aggregation gateways reject non-standard ``enable_thinking``
+        # for routed models. Enforce the endpoint capability even if an older
+        # UI save says otherwise.
         thinking_control = "none"
     else:
         thinking_control = _normalize_thinking_control(merged.get("thinking_control"))
@@ -183,11 +206,12 @@ def _normalize_provider_entry(name: str, raw: dict) -> dict:
         # Request identity is an endpoint contract, not a model-name heuristic.
         merged.pop("session_header", None)
         merged.pop("client_user_agent", None)
-    model_thinking_controls = (
-        dict(_OPENCODE_GO_MODEL_THINKING_CONTROLS)
-        if looks_like_opencode_console_go
-        else {}
-    )
+    if looks_like_opencode_console_go:
+        model_thinking_controls = dict(_OPENCODE_GO_MODEL_THINKING_CONTROLS)
+    elif looks_like_openkodo:
+        model_thinking_controls = dict(_OPENKODO_MODEL_THINKING_CONTROLS)
+    else:
+        model_thinking_controls = {}
     model_thinking_controls.update(
         _normalize_model_thinking_controls(merged.get("model_thinking_controls"))
     )

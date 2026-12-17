@@ -119,6 +119,7 @@ def test_send_voice_declaration_tracks_dynamic_tts_workers(monkeypatch):
                                 "description": "标签。",
                             },
                         },
+                        "required": ["style"],
                     },
                 },
             ]
@@ -126,14 +127,25 @@ def test_send_voice_declaration_tracks_dynamic_tts_workers(monkeypatch):
     monkeypatch.setattr(app_state, "tts_server", TTS(), raising=False)
 
     declaration = send_voice.get_declaration()
-    properties = declaration["parameters"]["properties"]
+    params = declaration["parameters"]
+    assert params["discriminator"] == {"propertyName": "plugin_id"}
+    branches = {
+        branch["properties"]["plugin_id"]["const"]: branch
+        for branch in params["oneOf"]
+    }
+    assert set(branches) == {"main", "song"}
+    assert branches["main"]["required"] == ["plugin_id", "text"]
+    assert branches["main"]["properties"]["speed"]["minimum"] == 0.5
+    assert branches["main"]["properties"]["speed"]["maximum"] == 2
+    assert branches["song"]["required"] == ["plugin_id", "style"]
+    assert "text" not in branches["song"]["properties"]
+    assert branches["song"]["properties"]["style"]["enum"] == ["pop", "rock"]
+    assert branches["song"]["properties"]["tags"]["minItems"] == 1
 
-    assert declaration["parameters"]["required"] == ["plugin_id"]
-    assert properties["plugin_id"]["enum"] == ["main", "song"]
-    assert properties["speed"]["minimum"] == 0.5
-    assert properties["speed"]["maximum"] == 2
-    assert properties["style"]["enum"] == ["pop", "rock"]
-    assert properties["tags"]["minItems"] == 1
+    signature = send_voice.get_prompt_signature()
+    assert 'plugin_id: "main";' in signature
+    assert 'plugin_id: "song";' in signature
+    assert " | {" in signature
 
 
 def test_get_weather_uses_python_first_contract():
